@@ -99,6 +99,17 @@ sound_files() {
     [ -f "$base/ucm2/conf.d/aoc-snd-card/aoc-snd-card.conf" ] && bash -n "$base/cs35l41-protection.conf"
 }
 check 'sound has its drivers, firmware and settings, and the speakers their lock' sound_files
+modem_files() {
+  local version
+  version=$(basename "$base")
+  [ -f "$base/google-modem-wwan.ko" ] && [ -f "$base/wwan.ko" ] && [ -x "$base/libexec/komodo-modem" ] &&
+    [ -x "$base/libexec/modem-setup" ] && [ -s "$base/modem/carrierconfig/cfg.db" ] &&
+    grep -qx "images=/usr/lib/modules/$version/modem" "$base/rfsd.conf" &&
+    grep -q "\"/usr/lib/modules/$version/modem/carrierconfig/cfg.db\"" "$base/dmail/device.toml" &&
+    # The modem's program and its calibration stay on the phone.
+    ! find "$base" -name 'modem.bin*' -o -name 'nv_*' -o -name 'RF_CFG*' | grep .
+}
+check 'the modem has its drivers, programs and network settings' modem_files
 # The services: systemd reads them, and what they name is there.
 services() {
   local wants name file missing=0
@@ -115,9 +126,11 @@ services() {
     esac
     ! systemd-analyze verify --man=no --root=unit-root "$name" 2>&1 | grep -F komodo- || missing=1
   done
+  # dmail starts this one.
+  ! systemd-analyze verify --man=no --root=unit-root komodo-modem.service 2>&1 | grep -E 'komodo-|run-modem' || missing=1
   return $missing
 }
-check 'systemd can start touch, Wi-Fi, Bluetooth and sound' services
+check 'systemd can start touch, Wi-Fi, Bluetooth, sound and the modem' services
 if [ -e "$base/synaptics.img" ] || find "$base/firmware" -name 'synaptics*' | grep -q .; then
   echo 'FAIL no firmware for the touch chip is in the images'
   ok=1

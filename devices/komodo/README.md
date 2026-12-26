@@ -50,7 +50,8 @@ devices/komodo/boot/build-images SOURCE_TREE FACTORY_ZIP BUSYBOX OUTPUT
 It writes `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot` and `dtbo`,
 and never calls fastboot. `FACTORY_ZIP` is Google's factory image of exactly
 the Android build on the phone: sizes and version numbers come from it, and the
-firmware of the GPU, Wi-Fi, Bluetooth and sound. Google publishes that nowhere else, so
+firmware of the GPU, Wi-Fi, Bluetooth and sound, and the modem's settings for
+each network. Google publishes that nowhere else, so
 do not pass the images on. `init_boot` is this repository's and not
 Denial's download, which cannot run on Linux 6.1.
 
@@ -59,7 +60,7 @@ Denial's download, which cannot run on Linux 6.1.
 | `boot/cmdline` | the kernel command line |
 | `boot/drivers-later` | which drivers stay out for now, and why |
 | `boot/tail/phone.conf` | which services of Denial's system start |
-| `boot/tail/systemd/system` | what starts touch, Wi-Fi, Bluetooth and sound |
+| `boot/tail/systemd/system` | what starts touch, Wi-Fi, Bluetooth, sound and the modem |
 | `boot/tail/ucm2` | the sound card's settings |
 
 ## Flash
@@ -124,11 +125,34 @@ If one is missing, look at `systemctl status komodo-bluetooth
   is only read. `boot/tail/cs35l41-protection.conf` tells it about this phone.
 - Programs see the speakers only when that has worked, and the kernel keeps the
   amplifiers off without it. The microphones do not depend on it.
-- The settings are those of Android for this phone. The earpiece is left for
-  calls.
+- The settings are those of Android for this phone.
 
 If there is no sound, look at `systemctl status komodo-sound
 'cs35l41-protection@*'`.
+
+## Calls, SMS and mobile data
+
+Denial's own programs do the work: `dmail` for calls, SMS and data, `rfsd` for the
+files the modem asks for, `callaudio` for the sound of a call. This folder adds
+what is different on this phone:
+
+- `modem/komodo-modem.c` starts the modem, which on Android a closed program
+  called `cbd` does. The modem has no program of its own in it, so each time the
+  phone sends it one from the `modem_b` partition, with the calibration from
+  `efs`. `dmail` starts it, and again if the modem stops.
+- `google-modem-wwan`, from komodo-kernel, gives Google's modem driver the
+  interface that Denial's programs expect.
+- `boot/tail/dmail/device.toml` and `rfsd.conf` say where things are.
+- `boot/tail/ucm2/komodo/VoiceCall.conf` is the sound of a call. Its volume cannot
+  be changed yet, and neither can it be muted.
+
+The partitions with the IMEI and the calibration are only read. What the modem
+saves goes to `/var/lib/rfsd`.
+
+The messages between phone and modem are not published. They are known from
+Denial's driver for the Pixel 6, and from reading what `cbd` sends.
+
+If there is no network, look at `systemctl status komodo-modem dmail 'rfsd@*'`.
 
 ## Test
 

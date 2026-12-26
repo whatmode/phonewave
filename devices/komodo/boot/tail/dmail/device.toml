@@ -1,0 +1,19 @@
+# The Pixel 9 Pro XL's Shannon modem, driven over SIT (services/modem/dmail,
+# DESIGN.md). confpack is the modem's own path to its carrier settings, and
+# cfg_db is where dmail reads them.
+[sit]
+port = "wwan0sit0"
+confpack = "/vendor/firmware/carrierconfig"
+cfg_db = "/usr/lib/modules/@release@/modem/carrierconfig/cfg.db"
+nr_mode = 1
+preferred_network_type = 9
+
+# What the modem's calls over 4G are told about the phone, as in the Android
+# build that the firmware comes from.
+[ims]
+manufacturer = "Google"
+model = "Pixel 9 Pro XL"
+build = "CP4A.261205.008.B2"
+device = "komodo"
+release = "17"
+sdk = "37"

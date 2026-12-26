@@ -1,0 +1,10 @@
+# dmail starts it, through libexec/modem-setup, and again if the modem stops.
+[Unit]
+Description=Modem
+RequiresMountsFor=/run/modem/image /run/modem/efs /run/modem/userdata /run/persist
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/modprobe google-modem-wwan
+ExecStart=/usr/lib/modules/%v/libexec/komodo-modem /run/modem/image/images/default /run/modem/efs /run/modem/userdata /run/persist
+TimeoutStartSec=55

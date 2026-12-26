@@ -8,7 +8,7 @@ SOURCE_TREE   komodo-kernel's tree, synced and built.
 FACTORY_ZIP   Google's factory image of exactly the Android build on the
               phone. Sizes, headers and version numbers are read from it, and
               the firmware of the GPU, Wi-Fi, Bluetooth and sound goes from it
-              into the images. Google does not publish that anywhere else, so keep
+              into the images, and the modem's settings for each network. Google does not publish that anywhere else, so keep
               the images to yourself.
 BUSYBOX       a static arm64 busybox.
 OUTPUT        a folder that does not exist yet.
@@ -146,6 +146,10 @@ def read_firmware(archive, work):
     named = {c['firmware_file_name'] for c in json.loads((work / 'bluetooth.json').read_text())['firmware_configs']}
     if named != {BLUETOOTH_FIRMWARE}:
         sys.exit(f'Google now uses other Bluetooth firmware: {named}')
+    # The networks' settings, which the modem asks for as a file.
+    run('debugfs', '-R', f'rdump /firmware/carrierconfig {work}', vendor)
+    if not (work / 'carrierconfig/cfg.db').exists():
+        sys.exit(f'{archive} has no /firmware/carrierconfig')
     vendor.unlink()
 
 
@@ -266,10 +270,16 @@ def main(tree, factory, busybox, output, dropbear=None):
         shutil.copytree(HERE / 'tail', base, symlinks=True, dirs_exist_ok=True)
         shutil.copytree(stock / 'firmware', base / 'firmware')
         (base / 'libexec').mkdir(exist_ok=True)
-        run('aarch64-linux-gnu-gcc', '-static', '-O2', '-s', '-Wall', '-Wextra', '-Werror',
-            '-o', base / 'libexec/komodo-bluetooth', HERE.parent / 'bluetooth/komodo-bluetooth.c')
-        if not (base / 'panthor.ko').exists():
-            sys.exit(f'{dist} has no panthor.ko; build it with komodo-kernel/build.sh')
+        for name in ['bluetooth', 'modem']:
+            run('aarch64-linux-gnu-gcc', '-static', '-O2', '-s', '-Wall', '-Wextra', '-Werror',
+                '-o', base / f'libexec/komodo-{name}', HERE.parent / f'{name}/komodo-{name}.c')
+        shutil.copytree(stock / 'carrierconfig', base / 'modem/carrierconfig', symlinks=True)
+        for name in ['rfsd.conf', 'dmail/device.toml']:
+            text = (base / name).read_text()
+            (base / name).write_text(text.replace('@release@', release))
+        for name in ['panthor.ko', 'google-modem-wwan.ko']:
+            if not (base / name).exists():
+                sys.exit(f'{dist} has no {name}; build it with komodo-kernel/build.sh')
         drivers = len(list(base.rglob('*.ko')))
         run('mkfs.erofs', '--quiet', '-b4096', '-zlz4hc', '--all-root', '-T0',
             work / 'tail.erofs', root / 'lib/modules')

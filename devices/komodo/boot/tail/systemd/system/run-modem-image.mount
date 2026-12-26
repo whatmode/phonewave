@@ -1,0 +1,9 @@
+[Unit]
+Description=The modem's program
+
+[Mount]
+What=/dev/disk/by-partlabel/modem_b
+Where=/run/modem/image
+Type=ext4
+Options=ro,nosuid,nodev,noexec
+DirectoryMode=0700

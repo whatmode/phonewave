@@ -1,0 +1,9 @@
+[Unit]
+Description=The modem's calibration
+
+[Mount]
+What=/dev/disk/by-partlabel/efs
+Where=/run/modem/efs
+Type=f2fs
+Options=ro,norecovery,nosuid,nodev,noexec
+DirectoryMode=0700

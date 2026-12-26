@@ -12,6 +12,8 @@ if [ -d "$folder" ]; then
 	mkdir -p "$folder/conf.d"
 	ln -sfn "$settings/conf.d/aoc-snd-card" "$folder/conf.d/aoc-snd-card"
 	ln -sfn "$settings/komodo" "$folder/komodo"
+	mkdir -p /etc/alsa/conf.d
+	ln -sfn "$settings/komodo/call-pcm.conf" /etc/alsa/conf.d/60-komodo-call.conf
 fi
 
 for _ in {1..100}; do
