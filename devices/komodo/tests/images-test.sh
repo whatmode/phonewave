@@ -22,6 +22,13 @@ for name in boot init_boot vendor_boot vendor_kernel_boot; do
   python3 "$tree/tools/mkbootimg/unpack_bootimg.py" --boot_img "$images/$name.img" --out "$name" > "$name.txt"
 done
 lz4 -dq boot/kernel Image
+python3 - "$images/boot.img" <<'P'
+import struct
+d = open(__import__('sys').argv[1], 'rb').read()
+size = struct.unpack_from('<I', d, 8)[0]
+open('tail.erofs', 'wb').write(d[4096 + -(-size // 4096) * 4096:])
+P
+fsck.erofs --extract=drivers tail.erofs > /dev/null
 cat vendor_boot/vendor_ramdisk00 vendor_kernel_boot/vendor_ramdisk00 init_boot/ramdisk > initrd
 cmdline=$(sed -n 's/^vendor command line args: //p' vendor_boot.txt)
 
@@ -49,6 +56,19 @@ ok=0
 expect() {
   if grep -qE "$2" text; then echo "PASS $1"; else echo "FAIL $1"; ok=1; fi
 }
+# The GPU's driver is for this kernel, is found by the hardware's name, and its
+# firmware is where it looks.
+gpu=$(find drivers -name panthor.ko)
+base=$(dirname "$gpu")
+if [ -n "$gpu" ] && [ "$(modinfo -F vermagic "$gpu" | cut -d' ' -f1)" = "$(basename "$base")" ] &&
+   grep -q 'Carm,malit6xx panthor$' "$base/modules.alias" &&
+   ! grep -q 'mali_kbase' "$base/modules.dep" &&
+   [ "$(head -c 4 "$base/firmware/arm/mali/arch11.8/mali_csffw.bin" | od -An -tx1 | tr -d ' ')" = 6e3af1c3 ]; then
+  echo 'PASS the GPU has its driver and firmware'
+else
+  echo 'FAIL the GPU has its driver and firmware'
+  ok=1
+fi
 expect 'komodo-init ran from the images' '^komodo-init: started on '
 expect 'write protection is complete' '^komodo-init: write protection: [1-9][0-9]* on, 0 failed, /dev/sda hidden$'
 expect 'system started and all its checks passed' '^startup-test: end, 0 failed$'

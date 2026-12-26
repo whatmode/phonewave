@@ -38,8 +38,9 @@ devices/komodo/boot/build-images SOURCE_TREE FACTORY_ZIP BUSYBOX OUTPUT
 
 It writes `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot` and `dtbo`,
 and never calls fastboot. `FACTORY_ZIP` is Google's factory image of exactly
-the Android build on the phone: sizes and version numbers come from it, and no
-file of it goes into the images. `init_boot` is this repository's and not
+the Android build on the phone: sizes and version numbers come from it, and one
+file, the GPU's firmware. Google publishes that nowhere else, so do not pass
+the images on. `init_boot` is this repository's and not
 Denial's download, which cannot run on Linux 6.1.
 
 | File | What it decides |
@@ -47,6 +48,12 @@ Denial's download, which cannot run on Linux 6.1.
 | `boot/cmdline` | the kernel command line |
 | `boot/drivers-later` | which drivers stay out for now, and why |
 | `boot/tail/phone.conf` | which services of Denial's system start |
+
+## GPU
+
+Panthor, from komodo-kernel, replaces Google's driver. It is not among the
+startup drivers: the installed system loads it when it finds the GPU, so the
+installer works without it. If it fails, look for `panthor` in the kernel log.
 
 ## Test
 

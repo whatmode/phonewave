@@ -6,8 +6,9 @@ only writes files, and never calls fastboot.
 
 SOURCE_TREE   komodo-kernel's tree, synced and built.
 FACTORY_ZIP   Google's factory image of exactly the Android build on the
-              phone. Sizes, headers and version numbers are read from it. No
-              file of it goes into the images.
+              phone. Sizes, headers and version numbers are read from it. One
+              file of it goes into the images: the GPU's firmware. Google does
+              not publish that anywhere else, so keep the images to yourself.
 BUSYBOX       a static arm64 busybox.
 OUTPUT        a folder that does not exist yet.
 DROPBEAR      a static arm64 dropbearmulti, for SSH in the rescue. Without it
@@ -19,7 +20,7 @@ DROPBEAR      a static arm64 dropbearmulti, for SSH in the rescue. Without it
   vendor_kernel_boot  komodo-init, Google's startup drivers, device trees
   dtbo                Google's board overlays
 
-Needs lz4, cpio, depmod, mkfs.erofs and aarch64-linux-gnu-gcc.
+Needs lz4, cpio, depmod, debugfs, mkfs.erofs and aarch64-linux-gnu-gcc.
 """
 import hashlib
 import io
@@ -40,6 +41,10 @@ IMAGES = ['boot', 'init_boot', 'vendor_boot', 'vendor_kernel_boot', 'dtbo']
 PAGE = 4096
 # The board of the phones on sale: DTBO id and revision.
 BOARD = (0x60806, 0x10000)
+# The GPU's firmware: the file Google's driver takes in Android 17, and the name
+# Panthor looks for.
+GPU_FIRMWARE = 'mali_csffw-r54p3.bin'
+PANTHOR_FIRMWARE = 'firmware/arm/mali/arch11.8/mali_csffw.bin'
 
 
 def run(*args, **options):
@@ -77,6 +82,13 @@ def read_factory(archive, work, tools):
         with outer.open(inner[0]) as file, zipfile.ZipFile(file) as images:
             for name in IMAGES:
                 images.extract(f'{name}.img', work)
+            images.extract('vendor.img', work)
+    run('debugfs', '-R', f'dump /firmware/{GPU_FIRMWARE} {work}/gpu-firmware', work / 'vendor.img')
+    (work / 'vendor.img').unlink()
+    # debugfs reports no error for a file that is not there.
+    firmware = work / 'gpu-firmware'
+    if not firmware.exists() or firmware.read_bytes()[:4] != bytes.fromhex('6e3af1c3'):
+        sys.exit(f'{archive} has no GPU firmware {GPU_FIRMWARE}')
     facts = {}
     for name in IMAGES:
         path = work / f'{name}.img'
@@ -201,6 +213,11 @@ def main(tree, factory, busybox, output, dropbear=None):
         base = collect_drivers(dist, release, root)
         drop(base, release, root, later)
         shutil.copytree(HERE / 'tail', base, dirs_exist_ok=True)
+        gpu = base / PANTHOR_FIRMWARE
+        gpu.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(stock / 'gpu-firmware', gpu)
+        if not (base / 'panthor.ko').exists():
+            sys.exit(f'{dist} has no panthor.ko; build it with komodo-kernel/build.sh')
         drivers = len(list(base.rglob('*.ko')))
         run('mkfs.erofs', '--quiet', '-b4096', '-zlz4hc', '--all-root', '-T0',
             work / 'tail.erofs', root / 'lib/modules')
