@@ -1,0 +1,45 @@
+# Drivers of Google's build that are left out for now, one a line, each with
+# what has to come first. Everything else is on the phone, where udev loads
+# what the hardware asks for. A driver another one needs cannot be left out.
+
+# The GPU gets Panthor instead.
+mali_kbase
+mali_pixel
+mali_kutf
+mali_kutf_clk_rate_trace_test_portal
+
+# Vibration by sound: goes with the vibration motor below.
+snd-soc-cs40l26
+
+# Tunes Wi-Fi together with Android's power service, which is not here.
+wlan_ptracker
+
+# Vibration: needs its firmware.
+cs40l26-i2c
+cs40l26-core
+cl_dsp-core
+
+# No Linux program uses these yet: cameras, AI and signal processors,
+# ultra-wideband, NFC and secure elements, GPS, fingerprint.
+lwis
+rio
+gxp
+qm35
+aoc_uwb_platform_drv
+aoc_uwb_service_dev
+st21nfc
+st33spi
+st54spi
+bcm47765
+goodixfp
+qbt_handler
+
+# Google's tests.
+acpm_mbox_test
+aoc_unit_test_dev
+exynos-debug-test
+gs-panel-common-test
+panel-gs-tk4c-test
+sscoredump_sample_test
+sscoredump_test
+trusty-test
