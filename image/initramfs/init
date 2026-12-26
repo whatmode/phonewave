@@ -205,6 +205,16 @@ tail_offset() {
 		echo $(( (off + 4095) / 4096 * 4096 ))
 	fi
 }
+# Older kernels have no fsoffset, such as the Pixel 9's 6.1: a loop
+# device that starts at the filesystem does the same.
+loop=
+loop_mount() {
+	loop=$(losetup -f) && losetup -r -o $1 $loop $2 || { loop=; return 1; }
+	mount -t erofs -o ro $loop /newroot/usr/lib/modules 2>/dev/null && return 0
+	losetup -d $loop
+	loop=
+	return 1
+}
 modules() {
 	release=$(uname -r)
 	for b in /sys/class/block/sd*; do
@@ -214,10 +224,12 @@ modules() {
 		# Only a filesystem there, with erofs's magic 1 KiB in: mounting a
 		# slot without one, such as stock's, makes erofs complain.
 		[ "$(dd if=$boot bs=4 skip=$(( (offset + 1024) / 4 )) count=1 2>/dev/null | od -An -tx4 | tr -d ' ')" = e0f5e1e2 ] || continue
-		mount -t erofs -o ro,fsoffset=$offset $boot /newroot/usr/lib/modules 2>/dev/null || continue
+		mount -t erofs -o ro,fsoffset=$offset $boot /newroot/usr/lib/modules 2>/dev/null ||
+			loop_mount $offset $boot || continue
 		[ -d /newroot/usr/lib/modules/$release ] &&
 			slot=$(sed -n 's/^PARTNAME=boot//p' $b/uevent) && return 0
 		umount /newroot/usr/lib/modules
+		[ -z "$loop" ] || { losetup -d $loop; loop=; }
 	done
 	return 1
 }
