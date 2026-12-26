@@ -9,9 +9,10 @@ a phone yet.**
 Denial's early userspace expects storage and USB inside the kernel. In
 Google's kernel they are modules, so the phone starts in three steps:
 
-1. `boot/startup/komodo-init` loads Google's 217 startup drivers from the
+1. `boot/startup/komodo-init` loads Google's startup drivers from the
    `vendor_kernel_boot` ramdisk. `boot/startup/order-modules` settles their
    order when the image is built.
+   The kernel loads two of them itself, even earlier: see "The memory guard".
 2. Denial's own `/init`, from `init_boot`, finds the installed system or stops
    at its install screen.
 3. systemd takes over.
@@ -29,6 +30,16 @@ It also notes in the kernel log, and in
 `/komodo-report`, which drivers failed, what is still waiting for something,
 and whether storage, USB, display and input appeared. The rescue's USB serial
 shell can read both.
+
+### The memory guard
+
+Google's kernel starts with pKVM on: a small program below Linux decides which
+memory the screen, USB and GPU may reach. It takes its two drivers only before
+Linux gives up that power, so the kernel loads them itself, before
+`komodo-init`, through `/system/bin/modprobe`. On Android that is part of
+`init_boot`; here it is `boot/startup/early-modprobe`. Without it the phone
+would start with a black screen and no USB. `komodo-init` reports what the
+guard said and how many drivers came early.
 
 ## Build the images
 

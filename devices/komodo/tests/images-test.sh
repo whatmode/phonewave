@@ -7,8 +7,10 @@
 #
 #   images-test.sh IMAGES SOURCE_TREE
 #
-# The phone's own drivers run here without the phone's hardware, so those that
-# need the chip's clock table fail. Storage is a USB disk.
+# The memory guard (pKVM) is on, as Google's kernel asks for. The phone's own
+# drivers run here without the phone's hardware, so those that need the chip's
+# clock table fail: exynos-pd, one of the guard's two drivers, is among them.
+# Storage is a USB disk.
 set -euo pipefail
 images=$(realpath "${1:?usage: images-test.sh IMAGES SOURCE_TREE}")
 tree=$(realpath "${2:?usage: images-test.sh IMAGES SOURCE_TREE}")
@@ -43,12 +45,12 @@ parts=(bootloader_a=persist.bin devinfo=devinfo.bin efs=efs.bin persist=persist.
 "$here/make-disk" disk "${parts[@]}" userdata=system.img
 cp disk before
 
-timeout 300 qemu-system-aarch64 -machine virt,gic-version=3 -cpu max,pauth-impdef=on \
+timeout 300 qemu-system-aarch64 -machine virt,gic-version=3,virtualization=on -cpu max,pauth-impdef=on \
   -smp 2 -m 3072 -nic none -display none -monitor none -serial "file:$work/log" -no-reboot \
   -kernel Image -initrd initrd -device qemu-xhci -device usb-uas,id=uas \
   -drive if=none,id=ufs,format=raw,file=disk \
   -device scsi-hd,bus=uas.0,drive=ufs,logical_block_size=4096,physical_block_size=4096 \
-  -append "${cmdline/earlycon=exynos4210,0x10870000 console=ttySAC0,115200/console=ttyAMA0} panic=-1" || true
+  -append "${cmdline/earlycon=exynos4210,0x10870000 console=ttySAC0,115200/console=ttyAMA0} panic=-1 kvm-arm.protected_modules=pkvm_s2mpu-v9,exynos-pd" || true
 tr -d '\r' < log | sed 's/^\[ *[0-9.]*\]\[ *[TC][0-9]*\] //' > text
 grep -E '^(komodo-init|phone-init|startup-test):' text | grep -v 'FAILED' || true
 
@@ -70,6 +72,13 @@ else
   ok=1
 fi
 expect 'komodo-init ran from the images' '^komodo-init: started on '
+expect 'the memory guard is on' '^komodo-init: guard: .*Protected .* mode initialized successfully$'
+if grep -qE 'Failed to load pkvm module pkvm_s2mpu|Failed to load s2mpu el2|FAILED (pkvm-s2mpu-v9|samsung_iommu_v9)' text; then
+  echo 'FAIL its driver came in time, and the screen can use it'
+  ok=1
+else
+  expect 'its driver came in time, and the screen can use it' '^komodo-init: drivers: [1-9][0-9]* early'
+fi
 expect 'write protection is complete' '^komodo-init: write protection: [1-9][0-9]* on, 0 failed, /dev/sda hidden$'
 expect 'system started and all its checks passed' '^startup-test: end, 0 failed$'
 # All partitions before userdata, the first one the test system may change.

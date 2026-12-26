@@ -84,7 +84,7 @@ expect() {
 echo '== a phone with Denial installed'
 start system.img 240
 grep -E '^(komodo-init|phone-init|startup-test):' text || true
-expect 'all drivers loaded' '^komodo-init: drivers: [1-9][0-9]* loaded, 0 failed$'
+expect 'all drivers loaded' '^komodo-init: drivers: 0 early, [1-9][0-9]* loaded, 0 failed$'
 expect 'partitions found' '^komodo-init: storage: 1 disks, 4 partitions$'
 expect 'everything but userdata protected' '^komodo-init: write protection: 3 on, 0 failed, /dev/sda hidden$'
 expect 'system started and all its checks passed' '^startup-test: end, 0 failed$'

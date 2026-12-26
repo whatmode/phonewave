@@ -15,7 +15,8 @@ base=/lib/modules/$($bb uname -r)
 report=/komodo-report
 
 $bb mkdir -p /proc /sys /dev
-$bb mount -t proc proc /proc
+# The kernel mounted it already if it loaded drivers early.
+[ -e /proc/version ] || $bb mount -t proc proc /proc
 $bb mount -t sysfs sysfs /sys
 $bb mount -t devtmpfs devtmpfs /dev
 say() {
@@ -29,8 +30,16 @@ say "started on $($bb uname -r)"
 # when it needs a driver later on.
 echo /sbin/modprobe > /proc/sys/kernel/modprobe
 
+# With the memory guard on, the kernel has loaded a few drivers by now
+# (early-modprobe). Its own words about the guard, good or bad, go in the report.
+early=$($bb grep -c . /proc/modules)
+$bb dmesg | $bb grep -v 'command line' | $bb grep -iE 'Protected .* mode initialized|pkvm|s2mpu el2' | $bb sed 's/^\[[^]]*\]\(\[[^]]*\]\)* *//' |
+	while read -r line; do say "guard: $line"; done
+
 loaded=0 failed=0
 while read -r module; do
+	name=$(echo "${module##*/}" | $bb sed 's/\.ko$//; s/-/_/g')
+	$bb grep -q "^$name " /proc/modules && continue
 	if error=$($bb insmod "$base/$module" 2>&1); then
 		loaded=$((loaded + 1))
 	else
@@ -38,7 +47,7 @@ while read -r module; do
 		say "FAILED ${module##*/}: ${error##*: }"
 	fi
 done < /komodo-modules
-say "drivers: $loaded loaded, $failed failed"
+say "drivers: $early early, $loaded loaded, $failed failed"
 
 # Storage reports in a moment after its driver, one disk after the other. Go
 # on once both partitions that matter are there and nothing new came for 2 s.

@@ -45,6 +45,9 @@ BOARD = (0x60806, 0x10000)
 # Panthor looks for.
 GPU_FIRMWARE = 'mali_csffw-r54p3.bin'
 PANTHOR_FIRMWARE = 'firmware/arm/mali/arch11.8/mali_csffw.bin'
+# The drivers the kernel loads by itself, before any program runs, when the
+# bootloader turned the memory guard on. Google's device tree names them.
+EARLY = ['exynos-pd', 'pkvm_s2mpu-v9']
 
 
 def run(*args, **options):
@@ -180,6 +183,15 @@ def startup(tree, dist, work, release, later):
     (root / 'komodo-modules').write_bytes(order)
     shutil.copy(HERE / 'startup/komodo-init', root / 'komodo-init')
     os.chmod(root / 'komodo-init', 0o755)
+    named = re.search(rb'kvm-arm\.protected_modules=([^ "\0]+)', (dist / 'dtb.img').read_bytes())
+    if not named or named.group(1).decode().split(',') != EARLY:
+        sys.exit(f'the device tree names other early drivers than {EARLY}')
+    (root / 'komodo-early').mkdir()
+    for name in EARLY:
+        (root / 'komodo-early' / key(name)).write_bytes(run(HERE / 'startup/order-modules', base, name))
+    (root / 'system/bin').mkdir(parents=True)
+    shutil.copy(HERE / 'startup/early-modprobe', root / 'system/bin/modprobe')
+    os.chmod(root / 'system/bin/modprobe', 0o755)
     return root, len(order.split())
 
 

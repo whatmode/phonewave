@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Prints the order in which the phone loads Google's startup drivers.
 
-  order-modules MODULES_DIR
+  order-modules MODULES_DIR [DRIVER...]
 
 MODULES_DIR is lib/modules/RELEASE from Google's vendor_kernel_boot image.
 Its modules.load names the drivers; modules.dep says which others each one
 cannot load without, and modules.softdep which ones should come before or
 after it. Android's startup reads all three. BusyBox knows no softdep, so the
-order is settled here, once, and the phone only follows a list.
+order is settled here, once, and the phone only follows a list. With names, it
+prints only those drivers and what comes before them.
 """
 import os
 import re
@@ -23,8 +24,8 @@ def lines(path):
         return [l.strip() for l in file if l.strip() and not l.startswith('#')]
 
 
-def main(base):
-    wanted = lines(f'{base}/modules.load')
+def main(base, *names):
+    wanted = names or lines(f'{base}/modules.load')
     path, needs = {}, {}
     for line in lines(f'{base}/modules.dep'):
         name, _, rest = line.partition(':')
@@ -71,6 +72,6 @@ def main(base):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
-    main(sys.argv[1])
+    main(*sys.argv[1:])
