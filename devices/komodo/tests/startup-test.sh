@@ -63,9 +63,10 @@ touch root/usr/lib/phonewave-system/root
 install -m 755 system root/usr/lib/systemd/systemd
 mke2fs -q -t ext4 -d root system.img 64M
 truncate -s 16M empty.img
+head -c 4096 /dev/urandom > devinfo.img
 
 start() {
-  "$here/make-disk" disk boot_a=boot_a.img boot_b=boot.img "userdata=$1"
+  "$here/make-disk" disk boot_a=boot_a.img boot_b=boot.img devinfo=devinfo.img "userdata=$1"
   timeout "$2" qemu-system-aarch64 -machine virt,gic-version=3 -cpu max,pauth-impdef=on \
     -smp 2 -m 2048 -nic none -display none -monitor none -serial "file:$work/log" -no-reboot \
     -kernel "$dist/Image" -initrd initrd \
@@ -84,7 +85,8 @@ echo '== a phone with Denial installed'
 start system.img 240
 grep -E '^(komodo-init|phone-init|startup-test):' text || true
 expect 'all drivers loaded' '^komodo-init: drivers: [1-9][0-9]* loaded, 0 failed$'
-expect 'partitions found' '^komodo-init: storage: 1 disks, 3 partitions$'
+expect 'partitions found' '^komodo-init: storage: 1 disks, 4 partitions$'
+expect 'everything but userdata protected' '^komodo-init: write protection: 3 on, 0 failed, /dev/sda hidden$'
 expect 'system started and all its checks passed' '^startup-test: end, 0 failed$'
 [ $ok = 0 ] || tail -n 40 text >&2
 

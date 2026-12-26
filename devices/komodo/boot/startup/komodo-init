@@ -7,7 +7,9 @@
 # they are modules, so this loads them, writes down what appeared, and starts
 # Denial's /init, whatever happened: its rescue can still help.
 #
-# It writes to no partition.
+# It writes to no partition, and makes every one except userdata read-only for
+# everything that runs later. Some hold what makes this phone this phone: the
+# IMEI and serial numbers (devinfo, efs), calibration (persist), the bootloader.
 bb=/bin/busybox
 base=/lib/modules/$($bb uname -r)
 report=/komodo-report
@@ -38,10 +40,51 @@ while read -r module; do
 done < /komodo-modules
 say "drivers: $loaded loaded, $failed failed"
 
-# Storage reports in a moment after its driver.
-for i in $($bb seq 20); do
-	$bb grep -qsx PARTNAME=userdata /sys/class/block/sd*/uevent && break
+# Storage reports in a moment after its driver, one disk after the other. Go
+# on once both partitions that matter are there and nothing new came for 2 s.
+partitions() { $bb ls /sys/class/block 2>/dev/null | $bb grep -c '^sd'; }
+has() { $bb grep -qsx "PARTNAME=$1" /sys/class/block/sd*/uevent; }
+before=-1 quiet=0
+for i in $($bb seq 40); do
+	now=$(partitions)
+	if [ "$now" = "$before" ]; then quiet=$((quiet + 1)); else quiet=0; fi
+	before=$now
+	[ $quiet -ge 4 ] && has userdata && has devinfo && break
 	$bb usleep 500000
+done
+has devinfo || say "WARNING no devinfo partition appeared"
+
+# The read-only mark lasts until the phone restarts. The kernel then refuses
+# every write to the partition that a program makes. Root can lift the mark, so
+# it stops accidents, not attacks.
+#
+# A mark on a whole disk covers all its partitions. The disk that holds
+# userdata can therefore have none; its own device file, through which every
+# partition could be written, goes away instead.
+protected=0 open=0 hidden=
+for block in /sys/class/block/sd*; do
+	[ -e "$block" ] || continue
+	$bb grep -qx PARTNAME=userdata "$block/uevent" && continue
+	device=/dev/${block##*/}
+	if $bb grep -qsx PARTNAME=userdata "$block"/sd*/uevent; then
+		$bb rm -f "$device"
+		hidden=$device
+		continue
+	fi
+	$bb blockdev --setro "$device"
+	if [ "$($bb blockdev --getro "$device")" = 1 ]; then
+		protected=$((protected + 1))
+	else
+		open=$((open + 1))
+		say "WARNING $device is not write-protected"
+	fi
+done
+[ -z "$hidden" ] || [ ! -e "$hidden" ] || { open=$((open + 1)); say "WARNING $hidden is still there"; }
+say "write protection: $protected on, $open failed, ${hidden:-no disk} hidden"
+for block in /sys/class/block/sd*; do
+	$bb grep -qsx PARTNAME=userdata "$block/uevent" || continue
+	[ "$($bb blockdev --getro "/dev/${block##*/}")" = 0 ] && say "userdata can be written" ||
+		say "WARNING userdata is read-only: the system cannot start properly"
 done
 
 # What the rest of the port depends on, all in one go.
