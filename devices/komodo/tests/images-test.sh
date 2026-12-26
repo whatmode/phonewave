@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Starts the images build-images wrote, in an emulator and the way the phone's
+# bootloader does: kernel from boot, command line from vendor_boot, and the
+# ramdisks of vendor_boot, vendor_kernel_boot and init_boot in that order. The
+# disk holds the images themselves, partitions that must not change, and a
+# small system. It never talks to a phone.
+#
+#   images-test.sh IMAGES SOURCE_TREE
+#
+# The phone's own drivers run here without the phone's hardware, so those that
+# need the chip's clock table fail. Storage is a USB disk.
+set -euo pipefail
+images=$(realpath "${1:?usage: images-test.sh IMAGES SOURCE_TREE}")
+tree=$(realpath "${2:?usage: images-test.sh IMAGES SOURCE_TREE}")
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+(cd "$images" && sha256sum -c --quiet SHA256SUMS)
+
+for name in boot init_boot vendor_boot vendor_kernel_boot; do
+  python3 "$tree/tools/mkbootimg/unpack_bootimg.py" --boot_img "$images/$name.img" --out "$name" > "$name.txt"
+done
+lz4 -dq boot/kernel Image
+python3 - "$images/boot.img" <<'P'
+import struct
+d = open(__import__('sys').argv[1], 'rb').read()
+size = struct.unpack_from('<I', d, 8)[0]
+open('tail.erofs', 'wb').write(d[4096 + -(-size // 4096) * 4096:])
+P
+fsck.erofs --extract=drivers tail.erofs > /dev/null
+cat vendor_boot/vendor_ramdisk00 vendor_kernel_boot/vendor_ramdisk00 init_boot/ramdisk > initrd
+cmdline=$(sed -n 's/^vendor command line args: //p' vendor_boot.txt)
+
+aarch64-linux-gnu-gcc -static -O1 -Wall -Wextra -o system "$here/system.c"
+mkdir -p root/{dev,proc,sys,run,usr/lib/{modules,systemd,phonewave-system}}
+touch root/usr/lib/phonewave-system/root
+install -m 755 system root/usr/lib/systemd/systemd
+mke2fs -q -t ext4 -d root system.img 64M
+for name in devinfo efs persist; do head -c 1M /dev/urandom > $name.bin; done
+parts=(bootloader_a=persist.bin devinfo=devinfo.bin efs=efs.bin persist=persist.bin
+       "boot_a=$images/boot.img" "boot_b=$images/boot.img" "init_boot_b=$images/init_boot.img")
+"$here/make-disk" disk "${parts[@]}" userdata=system.img
+cp disk before
+
+timeout 300 qemu-system-aarch64 -machine virt,gic-version=3 -cpu max,pauth-impdef=on \
+  -smp 2 -m 3072 -nic none -display none -monitor none -serial "file:$work/log" -no-reboot \
+  -kernel Image -initrd initrd -device qemu-xhci -device usb-uas,id=uas \
+  -drive if=none,id=ufs,format=raw,file=disk \
+  -device scsi-hd,bus=uas.0,drive=ufs,logical_block_size=4096,physical_block_size=4096 \
+  -append "${cmdline/earlycon=exynos4210,0x10870000 console=ttySAC0,115200/console=ttyAMA0} panic=-1" || true
+tr -d '\r' < log | sed 's/^\[ *[0-9.]*\]\[ *[TC][0-9]*\] //' > text
+grep -E '^(komodo-init|phone-init|startup-test):' text | grep -v 'FAILED' || true
+
+ok=0
+expect() {
+  if grep -qE "$2" text; then echo "PASS $1"; else echo "FAIL $1"; ok=1; fi
+}
+# The GPU's driver is for this kernel, is found by the hardware's name, and its
+# firmware is where it looks.
+gpu=$(find drivers -name panthor.ko)
+base=$(dirname "$gpu")
+if [ -n "$gpu" ] && [ "$(modinfo -F vermagic "$gpu" | cut -d' ' -f1)" = "$(basename "$base")" ] &&
+   grep -q 'Carm,malit6xx panthor$' "$base/modules.alias" &&
+   ! grep -q 'mali_kbase' "$base/modules.dep" &&
+   [ "$(head -c 4 "$base/firmware/arm/mali/arch11.8/mali_csffw.bin" | od -An -tx1 | tr -d ' ')" = 6e3af1c3 ]; then
+  echo 'PASS the GPU has its driver and firmware'
+else
+  echo 'FAIL the GPU has its driver and firmware'
+  ok=1
+fi
+expect 'komodo-init ran from the images' '^komodo-init: started on '
+expect 'write protection is complete' '^komodo-init: write protection: [1-9][0-9]* on, 0 failed, /dev/sda hidden$'
+expect 'system started and all its checks passed' '^startup-test: end, 0 failed$'
+# All partitions before userdata, the first one the test system may change.
+start=$(python3 - "$@" <<'P'
+import struct
+d = open('disk', 'rb').read(6 * 4096)
+for i in range(128):
+    e = d[2 * 4096 + i * 128:][:128]
+    if e[56:].decode('utf-16-le').strip('\0') == 'userdata':
+        print(struct.unpack_from('<Q', e, 32)[0] * 4096)
+P
+)
+if cmp -s -n "$start" before disk; then
+  echo 'PASS not one byte before userdata changed'
+else
+  echo 'FAIL a protected partition changed'
+  ok=1
+fi
+if grep -qE 'Kernel panic|Internal error|Unable to handle' text; then
+  grep -E 'Kernel panic|Internal error|Unable to handle' text | head
+  echo 'FAIL the kernel crashed'
+  ok=1
+fi
+[ $ok = 0 ] || tail -n 40 text >&2
+exit $ok

@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests flash-phone with the real fastboot program and a pretend phone.
+
+  flash-test            needs fastboot; never talks to a phone
+
+The pretend phone listens on this computer only and answers as fastboot's
+protocol asks. It writes down every command, so the test sees what a real
+phone would have been told, not what the script says it did.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+
+SCRIPT = Path(__file__).resolve().parent.parent / 'flash-phone'
+NAMES = ('boot', 'init_boot', 'vendor_boot', 'vendor_kernel_boot', 'dtbo')
+GOOD = 'ripcurrentpro-17.0-1'
+OLD = 'ripcurrentpro-16.0-9'
+failed = 0
+
+
+class Phone:
+    def __init__(self, sizes):
+        self.vars = {'product': 'komodo', 'is-userspace': 'no', 'snapshot-update-status': 'none',
+                     'unlocked': 'yes', 'serialno': 'TEST123', 'battery-soc-ok': 'yes',
+                     'max-download-size': '0x10000000', 'slot-count': '2',
+                     **{f'partition-size:{n}_{s}': hex(sizes[n]) for n in NAMES for s in 'ab'}}
+        self.slot, self.bootloader = 'a', {'a': GOOD, 'b': GOOD}
+        self.changes, self.flashed, self.refuse, self.stuck = [], {}, None, False
+        self.socket = socket.create_server(('127.0.0.1', 0))
+        self.name = f'tcp:127.0.0.1:{self.socket.getsockname()[1]}'
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            link, _ = self.socket.accept()
+            try:
+                self.talk(link)
+            except (ConnectionError, struct.error):
+                pass
+            link.close()
+
+    def talk(self, link):
+        def take(n):
+            data = b''
+            while len(data) < n:
+                part = link.recv(min(n - len(data), 1 << 20))
+                if not part:
+                    raise ConnectionError
+                data += part
+            return data
+
+        def message():
+            return take(struct.unpack('>Q', take(8))[0])
+
+        def say(text):
+            link.sendall(struct.pack('>Q', len(text)) + text.encode())
+
+        take(4)
+        link.sendall(b'FB01')
+        data = b''
+        while True:
+            command = message().decode()
+            verb, _, rest = command.partition(':')
+            if verb == 'getvar':
+                value = {'current-slot': self.slot,
+                         'version-bootloader': self.bootloader[self.slot]}.get(rest, self.vars.get(rest))
+                say('FAILunknown variable' if value is None else 'OKAY' + value)
+            elif verb == 'download':
+                size = int(rest, 16)
+                say(f'DATA{size:08x}')
+                data = b''
+                while len(data) < size:
+                    data += message()
+                say('OKAY')
+            else:
+                self.changes.append(command)
+                if self.refuse and self.refuse in command:
+                    say('FAILno')
+                    continue
+                if verb == 'flash':
+                    self.flashed[rest] = data
+                if verb == 'set_active' and not self.stuck:
+                    self.slot = rest
+                say('OKAY')
+
+
+def check(ok, what, output=''):
+    global failed
+    print('PASS' if ok else 'FAIL', what)
+    if not ok:
+        failed += 1
+        print(output)
+
+
+with tempfile.TemporaryDirectory() as scratch:
+    scratch = Path(scratch)
+    images = scratch / 'images'
+    images.mkdir()
+    content = {n: os.urandom(8192 * (i + 1)) for i, n in enumerate(NAMES)}
+    for n in NAMES:
+        (images / f'{n}.img').write_bytes(content[n])
+    (images / 'SHA256SUMS').write_text(
+        ''.join(f'{hashlib.sha256(content[n]).hexdigest()}  {n}.img\n' for n in NAMES))
+    (images / 'BOOTLOADER').write_text(GOOD + '\n')
+    (images / 'BUILT-FOR').write_text('google/komodo/test\nLinux\n')
+    count, phones = 0, []
+
+    def new_phone(seen_b=True, **variables):
+        """A phone, and an empty memory of the script."""
+        global count
+        count += 1
+        phone = Phone({n: len(content[n]) for n in NAMES})
+        phones.append(phone)
+        phone.notes = scratch / f'notes{count}'
+        if seen_b:
+            phone.slot = 'b'
+            run(phone, 'check')
+            phone.slot = 'a'
+        phone.vars.update(variables)
+        phone.vars = {k: v for k, v in phone.vars.items() if v is not None}
+        return phone
+
+    def run(phone, command, answer='', folder=images):
+        args = [sys.executable, SCRIPT, command, '--device', phone.name]
+        if command != 'back':
+            args.append(folder)
+        done = subprocess.run(args, input=answer + '\n', capture_output=True, text=True,
+                              env={**os.environ, 'XDG_STATE_HOME': str(phone.notes)})
+        return done.returncode, done.stdout + done.stderr
+
+    FIVE = [f'flash:{n}_b' for n in NAMES]
+
+    # The whole way, as it should go.
+    phone = new_phone()
+    code, text = run(phone, 'check')
+    check(code == 0 and not phone.changes, 'check: ready, and nothing is changed', text)
+    code, text = run(phone, 'write', 'write slot b')
+    check(code == 0 and phone.changes == FIVE, 'write: the five partitions of slot B, nothing else',
+          text + str(phone.changes))
+    check(phone.flashed == {f'{n}_b': content[n] for n in NAMES}, 'each got its own image, whole')
+    check(phone.slot == 'a', 'and Android is still the one in use')
+    code, text = run(phone, 'start', 'start slot b')
+    check(code == 0 and phone.changes == [*FIVE, 'set_active:b', 'reboot'], 'start: switch and restart', text)
+    code, text = run(phone, 'back', 'back to android')
+    check(code == 0 and phone.changes[-2:] == ['set_active:a', 'reboot'], 'back: Android again', text)
+
+    # Every reason to refuse. The right answer is typed each time, so only the
+    # check itself can stop it.
+    phone = new_phone(seen_b=False)
+    code, text = run(phone, 'write', 'write slot b')
+    check(code and not phone.changes and 'Not known' in text, 'slot B\'s bootloader was never seen', text)
+
+    phone = new_phone(seen_b=False)
+    phone.bootloader['b'], phone.slot = OLD, 'b'
+    run(phone, 'check')
+    phone.slot = 'a'
+    code, text = run(phone, 'write', 'write slot b')
+    check(code and not phone.changes and OLD in text, 'slot B has an older bootloader', text)
+
+    phone = new_phone()
+    notes = phone.notes / 'komodo-flash.json'
+    old = json.loads(notes.read_text())
+    for entry in old.values():
+        entry['slot b']['time'] -= 25 * 3600
+    notes.write_text(json.dumps(old))
+    code, text = run(phone, 'write', 'write slot b')
+    check(code and not phone.changes and 'Not known' in text, 'slot B was seen too long ago', text)
+
+    phone = new_phone(serialno='OTHER')
+    code, text = run(phone, 'write', 'write slot b')
+    check(code and not phone.changes, 'slot B was seen on another phone', text)
+
+    phone = new_phone()
+    phone.bootloader['a'] = OLD
+    code, text = run(phone, 'write', 'write slot b')
+    check(code and not phone.changes, 'slot A has another Android build', text)
+
+    phone = new_phone()
+    phone.slot = 'b'
+    code, text = run(phone, 'write', 'write slot b')
+    check(code and not phone.changes, 'the phone uses slot B', text)
+
+    for what, variables in {
+        'another Pixel': {'product': 'caiman'},
+        'a phone that does not tell what it is': {'product': None},
+        'a locked bootloader': {'unlocked': 'no'},
+        'fastbootd instead of the bootloader': {'is-userspace': 'yes'},
+        'an update that waits': {'snapshot-update-status': 'snapshotted'},
+        'an update under way': {'snapshot-update-status': 'merging'},
+        'an update state that is not told': {'snapshot-update-status': None},
+        'a partition of another size': {'partition-size:dtbo_b': '0x1000'},
+        'a partition size that is not told': {'partition-size:boot_b': None},
+        'an empty battery': {'battery-soc-ok': 'no'},
+    }.items():
+        phone = new_phone(**variables)
+        code, text = run(phone, 'write', 'write slot b')
+        check(code and not phone.changes, f'refused: {what}', text + str(phone.changes))
+
+    phone = new_phone()
+    for answer in ('', 'y', 'yes', 'write slot a'):
+        code, text = run(phone, 'write', answer)
+        check(code and not phone.changes, f'the answer "{answer}" is no yes', text)
+
+    code, text = run(phone, 'start', 'start slot b')
+    check(code and not phone.changes, 'start before write', text)
+
+    # Damaged and foreign files.
+    broken = scratch / 'broken'
+    broken.mkdir()
+    for file in images.iterdir():
+        (broken / file.name).write_bytes(file.read_bytes())
+    data = bytearray(content['boot'])
+    data[100] ^= 1
+    (broken / 'boot.img').write_bytes(data)
+    code, text = run(phone, 'write', 'write slot b', broken)
+    check(code and not phone.changes and 'damaged' in text, 'one wrong bit in an image', text)
+    (broken / 'boot.img').write_bytes(content['boot'])
+    with open(broken / 'SHA256SUMS', 'a') as file:
+        file.write(f'{"0" * 64}  bootloader.img\n')
+    code, text = run(phone, 'write', 'write slot b', broken)
+    check(code and not phone.changes, 'a folder that also lists a bootloader', text)
+
+    # Trouble half way.
+    phone = new_phone()
+    phone.refuse = 'vendor_boot_b'
+    code, text = run(phone, 'write', 'write slot b')
+    check(code and phone.changes == FIVE[:3] and phone.slot == 'a', 'a failed write stops, slot A stays', text)
+    phone.refuse = None
+    phone.changes.clear()
+    code, text = run(phone, 'start', 'start slot b')
+    check(code and not phone.changes, 'and what is half written cannot be started', text)
+
+    phone = new_phone()
+    run(phone, 'write', 'write slot b')
+    phone.stuck = True
+    phone.changes.clear()
+    code, text = run(phone, 'start', 'start slot b')
+    check(code and phone.changes == ['set_active:b', 'set_active:a'], 'no restart when the switch did not work', text)
+
+    phone = new_phone()
+    run(phone, 'write', 'write slot b')
+    phone.refuse = 'reboot'
+    code, text = run(phone, 'start', 'start slot b')
+    check(code and 'Run "back"' in text, 'a failed restart says how to return', text)
+
+    # Whatever happened above, no phone was told anything else.
+    allowed = {*FIVE, 'set_active:a', 'set_active:b', 'reboot'}
+    told = {command for phone in phones for command in phone.changes}
+    check(told == allowed, 'over all tests, no other command reached a phone', str(told - allowed))
+
+print(f'flash-test: {failed} failed')
+sys.exit(bool(failed))
