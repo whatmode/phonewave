@@ -1,0 +1,23 @@
+#!/bin/busybox sh
+# /system/bin/modprobe in the vendor_kernel_boot ramdisk. The kernel itself
+# runs it, before komodo-init and only when the bootloader turned on the memory
+# guard (pKVM): from then on a small program below Linux decides which memory
+# the screen, USB and GPU may reach. The guard only accepts its two drivers
+# before Linux gives up that power. Later is too late, and without them those
+# parts do not start.
+#
+# The kernel calls it as: modprobe -q [-d DIR] -- NAME
+# Android has a real modprobe here; this one only knows the drivers for which
+# build-images made a list in /komodo-early.
+bb=/bin/busybox
+for name; do :; done
+name=$(echo "$name" | $bb tr - _)
+base=/lib/modules/$($bb uname -r)
+[ -f "/komodo-early/$name" ] || exit 1
+
+loaded() { $bb grep -q "^$1 " /proc/modules; }
+while read -r module; do
+	one=$(echo "${module##*/}" | $bb sed 's/\.ko$//; s/-/_/g')
+	loaded "$one" || $bb insmod "$base/$module"
+done < "/komodo-early/$name"
+loaded "$name"

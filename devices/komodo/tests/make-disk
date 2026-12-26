@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Writes a disk image with the partitions a test needs, in the 4096-byte
+sectors a phone's storage has.
+
+  make-disk DISK NAME=FILE ...
+"""
+import struct
+import sys
+import uuid
+import zlib
+
+SECTOR = 4096
+TYPE = uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le
+
+
+def main(disk, parts):
+    entries, data, at = b'', [], 6
+    for part in parts:
+        name, _, path = part.partition('=')
+        with open(path, 'rb') as file:
+            content = file.read()
+        sectors = -(-len(content) // SECTOR)
+        entries += struct.pack('<16s16sQQQ72s', TYPE, uuid.uuid4().bytes_le, at,
+                               at + sectors - 1, 0, name.encode('utf-16-le'))
+        data.append((at, content))
+        at += sectors
+    entries = entries.ljust(128 * 128, b'\0')
+    last, guid = at + 5, uuid.uuid4().bytes_le
+
+    def header(here, other, table):
+        fields = lambda crc: struct.pack(
+            '<8sIIIIQQQQ16sQIII', b'EFI PART', 0x10000, 92, crc, 0, here, other,
+            6, at - 1, guid, table, 128, 128, zlib.crc32(entries))
+        return fields(zlib.crc32(fields(0)))
+
+    with open(disk, 'wb') as out:
+        out.truncate((last + 1) * SECTOR)
+        out.seek(446)
+        out.write(struct.pack('<8B2I', 0, 0, 2, 0, 0xee, 255, 255, 255, 1, last))
+        out.seek(510)
+        out.write(b'\x55\xaa')
+        for sector, content in [(1, header(1, last, 2)), (2, entries), *data,
+                                (last - 4, entries), (last, header(last, 1, last - 4))]:
+            out.seek(sector * SECTOR)
+            out.write(content)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    main(sys.argv[1], sys.argv[2:])
