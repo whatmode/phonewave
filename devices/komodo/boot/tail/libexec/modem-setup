@@ -1,0 +1,12 @@
+#!/bin/bash
+# What the modem needs before it answers. dmail runs this and waits for it
+# (services/modem/dmail/DESIGN.md, Boot). With the modem up it changes nothing.
+port=/dev/wwan0sit0
+[[ -e $port ]] && exit 0
+systemctl start komodo-modem.service || exit 1
+for _ in {1..50}; do
+	[[ -e $port ]] && exit 0
+	sleep 0.1
+done
+echo "modem-setup: the modem is online but $port is not there" >&2
+exit 1

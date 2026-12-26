@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Builds the five boot images for the Pixel 9 Pro XL. No device access: it
+only writes files, and never calls fastboot.
+
+  build-images SOURCE_TREE FACTORY_ZIP BUSYBOX OUTPUT [DROPBEAR]
+
+SOURCE_TREE   komodo-kernel's tree, synced and built.
+FACTORY_ZIP   Google's factory image of exactly the Android build on the
+              phone. Sizes, headers and version numbers are read from it, and
+              the firmware of the GPU, Wi-Fi, Bluetooth and sound goes from it
+              into the images, and the modem's settings for each network. Google does not publish that anywhere else, so keep
+              the images to yourself.
+BUSYBOX       a static arm64 busybox.
+OUTPUT        a folder that does not exist yet.
+DROPBEAR      a static arm64 dropbearmulti, for SSH in the rescue. Without it
+              the rescue has fastboot and the USB serial shell.
+
+  boot                kernel, then the drivers for the installed system
+  init_boot           Denial's early userspace, from this repository
+  vendor_boot         the command line, and an empty ramdisk
+  vendor_kernel_boot  komodo-init, Google's startup drivers, device trees
+  dtbo                Google's board overlays
+
+Needs lz4, cpio, depmod, debugfs, mkfs.erofs and aarch64-linux-gnu-gcc.
+"""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+PHONEWAVE = HERE.parents[2]
+IMAGES = ['boot', 'init_boot', 'vendor_boot', 'vendor_kernel_boot', 'dtbo']
+PAGE = 4096
+# The board of the phones on sale: DTBO id and revision.
+BOARD = (0x60806, 0x10000)
+# The GPU's firmware: the file Google's driver takes in Android 17, and the name
+# Panthor looks for.
+GPU_FIRMWARE = 'mali_csffw-r54p3.bin'
+PANTHOR_FIRMWARE = 'firmware/arm/mali/arch11.8/mali_csffw.bin'
+# Bluetooth's, which boot/tail's komodo-bluetooth.service names.
+BLUETOOTH_FIRMWARE = 'BCM_200.hcd'
+# The drivers the kernel loads by itself, before any program runs, when the
+# bootloader turned the memory guard on. Google's device tree names them.
+EARLY = ['exynos-pd', 'pkvm_s2mpu-v9']
+
+
+def run(*args, **options):
+    done = subprocess.run([str(a) for a in args], capture_output=True, **options)
+    if done.returncode:
+        sys.exit(f'{args[0]} failed:\n{done.stderr.decode(errors="replace")}')
+    return done.stdout
+
+
+def key(name):
+    return re.sub(r'\.ko$', '', os.path.basename(name)).replace('-', '_')
+
+
+def config(path):
+    lines = (l.split('#')[0].strip() for l in path.read_text().splitlines())
+    return [l for l in lines if l]
+
+
+class Tools:
+    def __init__(self, tree):
+        self.avb = tree / 'prebuilts/kernel-build-tools/linux-x86/bin/avbtool'
+        self.make = tree / 'tools/mkbootimg/mkbootimg.py'
+        self.unpack = tree / 'tools/mkbootimg/unpack_bootimg.py'
+
+    def info(self, image):
+        return run(self.avb, 'info_image', '--image', image).decode()
+
+
+def read_factory(archive, work, tools):
+    """The stock boot images, and what the new ones take from them."""
+    with zipfile.ZipFile(archive) as outer:
+        inner = [n for n in outer.namelist() if re.search(r'/image-komodo-[^/]*\.zip$', n)]
+        if len(inner) != 1:
+            sys.exit(f'{archive} is not a factory image for komodo')
+        with outer.open(inner[0]) as file, zipfile.ZipFile(file) as images:
+            for name in IMAGES:
+                images.extract(f'{name}.img', work)
+            images.extract('vendor.img', work)
+            wants = images.read('android-info.txt').decode()
+    read_firmware(archive, work)
+    facts = {}
+    for name in IMAGES:
+        path = work / f'{name}.img'
+        info = tools.info(path)
+        facts[name] = {
+            'size': path.stat().st_size,
+            'rollback': re.search(r'^Rollback Index:\s+(\d+)$', info, re.M).group(1),
+            'props': re.findall(r"^\s*Prop: (\S+) -> '(.*)'$", info, re.M),
+        }
+    head = (work / 'boot.img').read_bytes()[:PAGE]
+    if head[:8] != b'ANDROID!' or struct.unpack_from('<I', head, 40)[0] != 4:
+        sys.exit('the stock boot image has another header version than 4')
+    # The bootloader of this Android build. flash-phone compares it with the phone's.
+    facts['bootloader'] = re.search(r'^require version-bootloader=(\S+)$', wants, re.M).group(1)
+    facts['build'] = dict(facts['boot']['props'])['com.android.build.boot.fingerprint']
+    facts['os_version'] = dict(facts['init_boot']['props'])['com.android.build.init_boot.os_version']
+    facts['patch'] = dict(facts['init_boot']['props'])['com.android.build.init_boot.security_patch']
+    return facts
+
+
+def read_firmware(archive, work):
+    """Copies what the drivers load into chips from the stock vendor partition."""
+    vendor = work / 'vendor.img'
+
+    def names(folder):
+        return [l.split('/')[5] for l in run('debugfs', '-R', f'ls -p {folder}', vendor).decode().splitlines() if l]
+
+    def copy(source, target):
+        target = work / 'firmware' / target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        run('debugfs', '-R', f'dump {source} {target}', vendor)
+        # debugfs reports no error for a file that is not there.
+        if not target.exists() or not target.stat().st_size:
+            sys.exit(f'{archive} has no {source}')
+        return target.read_bytes()
+
+    if copy(f'/firmware/{GPU_FIRMWARE}', PANTHOR_FIRMWARE.removeprefix('firmware/'))[:4] != bytes.fromhex('6e3af1c3'):
+        sys.exit(f'{GPU_FIRMWARE} is no GPU firmware')
+    # The driver picks its files by the chip it finds, so it gets all of them.
+    wifi = [n for n in names('/firmware') if re.match(r'(fw_)?bcmdhd', n)]
+    for kind in ['fw_bcmdhd.bin_4390', 'bcmdhd.cal_', 'bcmdhd_clm.blob_4390', 'bcmdhd_txcap.blob_4390']:
+        if not any(n.startswith(kind) for n in wifi):
+            sys.exit(f'{archive} has no Wi-Fi firmware {kind}*')
+    for name in wifi:
+        copy(f'/firmware/{name}', name)
+    # Sound: its processor, and the speakers' protection with this model's tuning.
+    copy('/firmware/aoc.bin', 'aoc.bin')
+    for name in ['cs35l41-dsp1-spk-prot.wmfw', 'cs35l41-dsp1-spk-prot.bin', 'R-cs35l41-dsp1-spk-prot.bin']:
+        copy(f'/firmware/{name}', name)
+    copy(f'/firmware/brcm/{BLUETOOTH_FIRMWARE}', f'brcm/{BLUETOOTH_FIRMWARE}')
+    run('debugfs', '-R', f'dump /etc/bluetooth/firmware_config.json {work}/bluetooth.json', vendor)
+    named = {c['firmware_file_name'] for c in json.loads((work / 'bluetooth.json').read_text())['firmware_configs']}
+    if named != {BLUETOOTH_FIRMWARE}:
+        sys.exit(f'Google now uses other Bluetooth firmware: {named}')
+    # The networks' settings, which the modem asks for as a file.
+    run('debugfs', '-R', f'rdump /firmware/carrierconfig {work}', vendor)
+    if not (work / 'carrierconfig/cfg.db').exists():
+        sys.exit(f'{archive} has no /firmware/carrierconfig')
+    vendor.unlink()
+
+
+def ramdisk(root, output):
+    files = run('sh', '-c', 'find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 --reproducible --quiet', cwd=root)
+    run('lz4', '-l', '-12', '--favor-decSpeed', '-f', '-', output, input=files)
+
+
+def collect_drivers(dist, release, target):
+    """Every driver of Google's build, in one modules folder."""
+    base = target / 'lib/modules' / release
+    base.mkdir(parents=True)
+    for name in ['system_dlkm', 'vendor_dlkm']:
+        with tarfile.open(dist / f'{name}_staging_archive.tar.gz') as archive:
+            for member in archive:
+                if member.name.endswith('.ko'):
+                    (base / os.path.basename(member.name)).write_bytes(archive.extractfile(member).read())
+    for path in dist.glob('*.ko'):
+        if not (base / path.name).exists():
+            shutil.copy(path, base)
+    for name in ['modules.builtin', 'modules.builtin.modinfo']:
+        shutil.copy(dist / name, base)
+    (base / 'modules.order').touch()
+    return base
+
+
+def dependencies(base):
+    needs = {}
+    for line in (base / 'modules.dep').read_text().splitlines():
+        name, _, rest = line.partition(':')
+        needs[key(name)] = {key(d) for d in rest.split()}
+    return needs
+
+
+def drop(base, release, root, later):
+    """Leaves out the drivers in drivers-later, and nothing that needs them."""
+    run('depmod', '-b', root, release)
+    needs = dependencies(base)
+    unknown = [n for n in later if key(n) not in needs]
+    if unknown:
+        sys.exit(f'drivers-later names drivers the build does not have: {unknown}')
+    out = {key(n) for n in later}
+    for name, rest in needs.items():
+        if name not in out and rest & out:
+            sys.exit(f'{name} stays, but needs {sorted(rest & out)} from drivers-later')
+    for path in base.rglob('*.ko'):
+        if key(path.name) in out:
+            path.unlink()
+    run('depmod', '-b', root, release)
+
+
+def startup(tree, dist, work, release, later):
+    """The vendor_kernel_boot ramdisk: Google's startup drivers and our init."""
+    root = work / 'startup'
+    stock = work / 'google-startup'
+    run('python3', Tools(tree).unpack, '--boot_img', dist / 'vendor_kernel_boot.img', '--out', stock)
+    root.mkdir()
+    files = run('lz4', '-dc', stock / 'vendor_ramdisk00')
+    run('cpio', '-idm', '--quiet', cwd=root, input=files)
+    base = root / 'lib/modules' / release
+    if not base.is_dir():
+        sys.exit(f'the startup drivers are not for {release}')
+    out = {key(n) for n in later}
+    wanted = (base / 'modules.load').read_text().split()
+    (base / 'modules.load').write_text(''.join(f'{n}\n' for n in wanted if key(n) not in out))
+    # Before depmod: Google's list of what should load before what.
+    soft = (base / 'modules.softdep').read_text()
+    drop(base, release, root, [n for n in later if any(key(w) == key(n) for w in wanted)])
+    (base / 'modules.softdep').write_text(soft)
+    order = run(HERE / 'startup/order-modules', base)
+    (root / 'komodo-modules').write_bytes(order)
+    shutil.copy(HERE / 'startup/komodo-init', root / 'komodo-init')
+    os.chmod(root / 'komodo-init', 0o755)
+    named = re.search(rb'kvm-arm\.protected_modules=([^ "\0]+)', (dist / 'dtb.img').read_bytes())
+    if not named or named.group(1).decode().split(',') != EARLY:
+        sys.exit(f'the device tree names other early drivers than {EARLY}')
+    (root / 'komodo-early').mkdir()
+    for name in EARLY:
+        (root / 'komodo-early' / key(name)).write_bytes(run(HERE / 'startup/order-modules', base, name))
+    (root / 'system/bin').mkdir(parents=True)
+    shutil.copy(HERE / 'startup/early-modprobe', root / 'system/bin/modprobe')
+    os.chmod(root / 'system/bin/modprobe', 0o755)
+    return root, len(order.split())
+
+
+def check_board(path):
+    data = path.read_bytes()
+    magic, _, _, size, count, first = struct.unpack_from('>6I', data)
+    if magic != 0xd7b7ab1e:
+        sys.exit(f'{path} is no DTBO image')
+    boards = [struct.unpack_from('>2I', data, first + i * size + 8) for i in range(count)]
+    if BOARD not in boards:
+        sys.exit(f'{path} has no overlay for board {BOARD[0]:#x} revision {BOARD[1]:#x}')
+
+
+def main(tree, factory, busybox, output, dropbear=None):
+    tree, factory, busybox, output = (Path(p).resolve() for p in (tree, factory, busybox, output))
+    dist, tools = tree / 'out/caimito/dist', Tools(tree)
+    if output.exists():
+        sys.exit(f'{output} exists already')
+    with tempfile.TemporaryDirectory() as scratch:
+        work = Path(scratch)
+        stock, new = work / 'stock', work / 'new'
+        stock.mkdir()
+        new.mkdir()
+        facts = read_factory(factory, stock, tools)
+        print(f'for {facts["build"]}')
+
+        image = (dist / 'Image').read_bytes()
+        release = re.search(rb'Linux version (\S+) \(', image).group(1).decode()
+        later = config(HERE / 'drivers-later')
+
+        # boot: the installed system's drivers follow the kernel. The
+        # bootloader never reads them; Denial mounts them from the partition.
+        root = work / 'system'
+        base = collect_drivers(dist, release, root)
+        drop(base, release, root, later)
+        shutil.copytree(HERE / 'tail', base, symlinks=True, dirs_exist_ok=True)
+        shutil.copytree(stock / 'firmware', base / 'firmware')
+        (base / 'libexec').mkdir(exist_ok=True)
+        for name in ['bluetooth', 'modem']:
+            run('aarch64-linux-gnu-gcc', '-static', '-O2', '-s', '-Wall', '-Wextra', '-Werror',
+                '-o', base / f'libexec/komodo-{name}', HERE.parent / f'{name}/komodo-{name}.c')
+        shutil.copytree(stock / 'carrierconfig', base / 'modem/carrierconfig', symlinks=True)
+        for name in ['rfsd.conf', 'dmail/device.toml']:
+            text = (base / name).read_text()
+            (base / name).write_text(text.replace('@release@', release))
+        for name in ['panthor.ko', 'google-modem-wwan.ko']:
+            if not (base / name).exists():
+                sys.exit(f'{dist} has no {name}; build it with komodo-kernel/build.sh')
+        drivers = len(list(base.rglob('*.ko')))
+        run('mkfs.erofs', '--quiet', '-b4096', '-zlz4hc', '--all-root', '-T0',
+            work / 'tail.erofs', root / 'lib/modules')
+        run('lz4', '-l', '-12', '-f', dist / 'Image', work / 'kernel')
+        run('python3', tools.make, '--header_version', 4, '--kernel', work / 'kernel',
+            '--output', new / 'boot.img')
+        with open(new / 'boot.img', 'ab') as file:
+            file.write(b'\0' * (-file.tell() % PAGE))
+            tail = file.tell()
+            file.write((work / 'tail.erofs').read_bytes())
+        if tail != PAGE + -(-(work / 'kernel').stat().st_size // PAGE) * PAGE:
+            sys.exit('the drivers are not where the early userspace looks for them')
+
+        vault = work / 'vault/image/initramfs-bin'
+        vault.mkdir(parents=True)
+        shutil.copy(busybox, vault / 'busybox')
+        if dropbear:
+            shutil.copy(dropbear, vault / 'dropbearmulti')
+        else:
+            (vault / 'dropbearmulti').write_text('#!/bin/sh\necho "no SSH in this image"\nexit 1\n')
+        run(PHONEWAVE / 'image/init-boot', work / 'early', '--ramdisk',
+            env={**os.environ, 'PHONEWAVE_VAULT': str(work / 'vault'),
+                 'PHONEWAVE_KERNEL': str(tree / 'aosp')})
+        run('python3', tools.make, '--header_version', 4, '--ramdisk', work / 'early',
+            '--os_version', facts['os_version'], '--os_patch_level', facts['patch'],
+            '--output', new / 'init_boot.img')
+
+        vendor = ['--header_version', 4, '--pagesize', 2048, '--base', 0,
+                  '--kernel_offset', 0x10008000, '--ramdisk_offset', 0x11000000,
+                  '--tags_offset', 0x10000100, '--dtb_offset', 0x11f00000]
+        empty = work / 'empty'
+        (empty / 'first_stage_ramdisk').mkdir(parents=True)
+        ramdisk(empty, work / 'empty.lz4')
+        (work / 'bootconfig').write_text('androidboot.boot_devices=13200000.ufs\n')
+        run('python3', tools.make, *vendor, '--vendor_cmdline', ' '.join(config(HERE / 'cmdline')),
+            '--ramdisk_type', 'platform', '--ramdisk_name', '',
+            '--vendor_ramdisk_fragment', work / 'empty.lz4',
+            '--vendor_bootconfig', work / 'bootconfig', '--vendor_boot', new / 'vendor_boot.img')
+
+        root, first = startup(tree, dist, work, release, later)
+        ramdisk(root, work / 'startup.lz4')
+        run('python3', tools.make, *vendor, '--dtb', dist / 'dtb.img',
+            '--ramdisk_type', 'platform', '--ramdisk_name', '',
+            '--vendor_ramdisk_fragment', work / 'startup.lz4',
+            '--vendor_boot', new / 'vendor_kernel_boot.img')
+
+        shutil.copy(dist / 'dtbo.img', new / 'dtbo.img')
+        check_board(new / 'dtbo.img')
+
+        for name in IMAGES:
+            path, fact = new / f'{name}.img', facts[name]
+            os.chmod(path, 0o644)
+            used = path.stat().st_size
+            # Unsigned, which only an unlocked bootloader starts. The rollback
+            # number is the stock one, so that none ever looks older.
+            run(tools.avb, 'add_hash_footer', '--image', path, '--partition_name', name,
+                '--partition_size', fact['size'], '--hash_algorithm', 'sha256',
+                '--algorithm', 'NONE', '--rollback_index', fact['rollback'],
+                *[a for k, v in fact['props'] for a in ('--prop', f'{k}:{v}')])
+            run(tools.avb, 'verify_image', '--image', path)
+            if path.stat().st_size != fact['size']:
+                sys.exit(f'{name}.img is not the size of its partition')
+            print(f'{name + ".img":24} {used / 2**20:5.1f} of {fact["size"] / 2**20:.0f} MiB')
+        sums = ''.join(f'{hashlib.sha256((new / f"{n}.img").read_bytes()).hexdigest()}  {n}.img\n'
+                       for n in IMAGES)
+        (new / 'SHA256SUMS').write_text(sums)
+        (new / 'BUILT-FOR').write_text(f'{facts["build"]}\nLinux {release}\n')
+        (new / 'BOOTLOADER').write_text(facts['bootloader'] + '\n')
+        shutil.copytree(new, output)
+        print(f'Linux {release}: {first} startup drivers, {drivers} for the system, '
+              f'{len(later)} left out')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) not in (5, 6):
+        sys.exit(__doc__)
+    main(*sys.argv[1:])

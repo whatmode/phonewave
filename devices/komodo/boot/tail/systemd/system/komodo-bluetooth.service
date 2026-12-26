@@ -1,0 +1,6 @@
+[Unit]
+Description=Bluetooth chip
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/modules/%v/libexec/komodo-bluetooth /dev/ttySAC18 /usr/lib/modules/%v/firmware/brcm/BCM_200.hcd /proc/device-tree/chosen/config/bt_addr

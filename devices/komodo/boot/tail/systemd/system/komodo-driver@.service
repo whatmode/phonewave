@@ -1,0 +1,12 @@
+# A driver that nothing asks for by name. The touch chip's name does not match
+# the one in Google's driver, and the Wi-Fi chip only shows up once its driver
+# has turned it on. Android loads both by hand too.
+[Unit]
+Description=Driver %i
+DefaultDependencies=no
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/modprobe %i

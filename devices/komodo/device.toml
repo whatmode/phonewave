@@ -1,0 +1,24 @@
+# Google Pixel 9 Pro XL. It runs Google's own 6.1 kernel, not Linux Perpetua;
+# the names below are from Google's device tree.
+codename = "komodo"
+model = "Google Pixel 9 Pro XL"
+chassis = "handset"
+soc = "zumapro"
+
+[display]
+# Google's panel driver panel-gs-km4.
+panel = "google,gs-km4"
+
+[touch]
+controller = "synaptics,tcm-spi"
+
+[gpu]
+# Mali-G715. Google's tree names it for its own driver, mali_kbase.
+compatible = "arm,malit6xx"
+
+# How a kernel gets onto the phone. The running system cannot write one: see
+# the write protection in boot/startup/komodo-init.
+[boot]
+partitions = ["boot", "init_boot", "vendor_boot", "vendor_kernel_boot", "dtbo"]
+running = false
+bootloader = true
