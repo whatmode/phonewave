@@ -83,6 +83,7 @@ def read_factory(archive, work, tools):
             for name in IMAGES:
                 images.extract(f'{name}.img', work)
             images.extract('vendor.img', work)
+            wants = images.read('android-info.txt').decode()
     run('debugfs', '-R', f'dump /firmware/{GPU_FIRMWARE} {work}/gpu-firmware', work / 'vendor.img')
     (work / 'vendor.img').unlink()
     # debugfs reports no error for a file that is not there.
@@ -101,6 +102,8 @@ def read_factory(archive, work, tools):
     head = (work / 'boot.img').read_bytes()[:PAGE]
     if head[:8] != b'ANDROID!' or struct.unpack_from('<I', head, 40)[0] != 4:
         sys.exit('the stock boot image has another header version than 4')
+    # The bootloader of this Android build. flash-phone compares it with the phone's.
+    facts['bootloader'] = re.search(r'^require version-bootloader=(\S+)$', wants, re.M).group(1)
     facts['build'] = dict(facts['boot']['props'])['com.android.build.boot.fingerprint']
     facts['os_version'] = dict(facts['init_boot']['props'])['com.android.build.init_boot.os_version']
     facts['patch'] = dict(facts['init_boot']['props'])['com.android.build.init_boot.security_patch']
@@ -285,6 +288,7 @@ def main(tree, factory, busybox, output, dropbear=None):
                        for n in IMAGES)
         (new / 'SHA256SUMS').write_text(sums)
         (new / 'BUILT-FOR').write_text(f'{facts["build"]}\nLinux {release}\n')
+        (new / 'BOOTLOADER').write_text(facts['bootloader'] + '\n')
         shutil.copytree(new, output)
         print(f'Linux {release}: {first} startup drivers, {drivers} for the system, '
               f'{len(later)} left out')

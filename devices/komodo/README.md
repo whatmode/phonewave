@@ -49,6 +49,37 @@ Denial's download, which cannot run on Linux 6.1.
 | `boot/drivers-later` | which drivers stay out for now, and why |
 | `boot/tail/phone.conf` | which services of Denial's system start |
 
+## Flash
+
+`flash-phone` replaces typed fastboot commands. It has no action for the
+bootloader, for slot A, or for unlocking and erasing. It needs Python 3 and
+Google's SDK Platform-Tools.
+
+```sh
+devices/komodo/flash-phone check IMAGES   # look only
+devices/komodo/flash-phone write IMAGES   # slot B's five startup partitions
+devices/komodo/flash-phone start IMAGES   # switch to slot B
+devices/komodo/flash-phone back           # Android again
+```
+
+**Slot B needs a current bootloader first.** Each slot has its own, and
+starting slot B uses slot B's. If it is older than the phone accepts, the phone
+may never start again. Google's [warning][images] is about other Pixels, but
+nothing says this one is safe. Before unlocking, with a backup made and
+automatic system updates off in Developer options:
+
+1. Sideload Google's full OTA image of the Android build the images are for. It
+   goes to the unused slot. Start Android, and let it finish the update.
+2. Go to the bootloader screen and run `check`. It says NO to several things,
+   but it notes the bootloader of the slot in use.
+3. Do 1 and 2 once more, for the other slot.
+4. `check` has to say yes for both slots, and that slot A is in use. If the
+   phone ended on slot B, do 1 and 2 a third time.
+
+The note about slot B is good for 24 hours, as an update may replace it.
+
+[images]: https://developers.google.com/android/images
+
 ## GPU
 
 Panthor, from komodo-kernel, replaces Google's driver. It is not among the
@@ -60,10 +91,12 @@ installer works without it. If it fails, look for `panthor` in the kernel log.
 ```sh
 devices/komodo/tests/images-test.sh IMAGES SOURCE_TREE
 devices/komodo/tests/startup-test.sh SOURCE_TREE BUSYBOX
+devices/komodo/tests/flash-test
 ```
 
 The first starts the built images themselves and tries to write to every
 protected partition. The second needs no images.
+The third tests `flash-phone` with the real fastboot and a pretend phone.
 
 It runs all three startup steps in an emulator, from a disk with the phone's partition
 names and 4096-byte sectors. The emulator is no Pixel: generic drivers stand

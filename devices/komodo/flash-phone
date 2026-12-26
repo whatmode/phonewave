@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Puts the images on a Pixel 9 Pro XL without room for typing mistakes.
+
+  flash-phone check IMAGES    look only: is this phone ready? Changes nothing
+  flash-phone write IMAGES    write the five startup partitions of slot B
+  flash-phone start IMAGES    switch to slot B and start it
+  flash-phone back            switch to slot A, where Android is, and start it
+
+  --device SERIAL             which phone, if there are several
+
+The phone must show its bootloader screen (hold Power and Volume down).
+IMAGES is the folder that boot/build-images made.
+
+Everything it can make a phone do is in ACTIONS below. There is no action for
+the bootloader, for slot A, for unlocking, locking or erasing.
+
+Slot B has a bootloader of its own, and starting slot B uses it. If that one is
+older than the phone accepts, the phone may never start again. fastboot shows
+only the version of the slot in use, so "check" has to be run once while the
+phone uses slot B with Android on it. "write" and "start" refuse until then.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+IMAGES = ('boot', 'init_boot', 'vendor_boot', 'vendor_kernel_boot', 'dtbo')
+
+# The only commands that change anything. "{}" is the image file.
+ACTIONS = {
+    **{f'write {name}': ('flash', f'{name}_b', '{}') for name in IMAGES},
+    'use slot b': ('set_active', 'b'),
+    'use slot a': ('set_active', 'a'),
+    'restart': ('reboot',),
+}
+
+# What slot B's bootloader was is remembered this long. A system update in the
+# background may replace it later.
+REMEMBER = 24 * 3600
+NOTES = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'komodo-flash.json'
+
+
+class Stop(Exception):
+    pass
+
+
+def fastboot(*args, timeout=30):
+    try:
+        done = subprocess.run(['fastboot', *args], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise Stop('fastboot is not installed. It is in Google\'s "SDK Platform-Tools".')
+    except subprocess.TimeoutExpired:
+        raise Stop('The phone does not answer. Check the cable and the screen of the phone.')
+    return done.returncode, done.stdout + done.stderr
+
+
+class Phone:
+    def __init__(self, serial):
+        _, text = fastboot('--version')
+        version = re.search(r'version (\d+)\.(\d+)\.(\d+)', text)
+        if not version or tuple(map(int, version.groups())) < (33, 0, 1):
+            raise Stop('This fastboot is too old. Take the newest "SDK Platform-Tools" from Google.')
+        if not serial:
+            _, text = fastboot('devices')
+            found = [line.split()[0] for line in text.splitlines()
+                     if re.search(r'\sfastbootd?$', line)]
+            if not found and 'no permissions' in text:
+                raise Stop('This computer may not use the phone. On Linux, install the package\n'
+                           '"android-sdk-platform-tools-common" or "android-udev", then reconnect.')
+            if not found:
+                raise Stop('No phone found. It must show its bootloader screen and be connected.')
+            if len(found) > 1:
+                raise Stop('Several phones found. Disconnect the others, or name one with --device.')
+            serial = found[0]
+        self.serial = serial
+
+    def ask(self, name):
+        """One value from the phone, or None if it does not know it."""
+        code, text = fastboot('-s', self.serial, 'getvar', name)
+        value = re.search(rf'^(?:\(bootloader\) )?{re.escape(name)}:[ \t]*(.*?)[ \t]*$', text, re.M)
+        return value.group(1) if code == 0 and value else None
+
+    def do(self, action, image=None):
+        command = [str(image) if part == '{}' else part for part in ACTIONS[action]]
+        code, text = fastboot('-s', self.serial, *command, timeout=300)
+        if code:
+            raise Stop(f'The phone refused "{action}":\n{text.strip()}')
+
+    def key(self):
+        """Names the phone in our notes without its serial number."""
+        serial = self.ask('serialno')
+        if not serial:
+            raise Stop('The phone does not tell its serial number.')
+        return hashlib.sha256(serial.encode()).hexdigest()[:16]
+
+
+def read_notes():
+    try:
+        return json.loads(NOTES.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def note(key, name, value):
+    notes = read_notes()
+    notes.setdefault(key, {})[name] = value
+    NOTES.parent.mkdir(parents=True, exist_ok=True)
+    fresh = NOTES.with_suffix('.new')
+    fresh.write_text(json.dumps(notes, indent=1))
+    fresh.replace(NOTES)
+
+
+def read_images(folder):
+    """The images, if they are whole and just the five."""
+    folder = Path(folder).resolve()
+    try:
+        lines = (folder / 'SHA256SUMS').read_text().splitlines()
+        bootloader = (folder / 'BOOTLOADER').read_text().strip()
+        build = (folder / 'BUILT-FOR').read_text().splitlines()[0]
+    except (OSError, IndexError) as error:
+        raise Stop(f'{folder} is not a folder made by boot/build-images: {error}')
+    sums = dict(reversed(line.split()) for line in lines)
+    if set(sums) != {f'{name}.img' for name in IMAGES} or not bootloader:
+        raise Stop(f'{folder} does not hold exactly the five images.')
+    sizes = {}
+    for name in IMAGES:
+        path = folder / f'{name}.img'
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            raise Stop(str(error))
+        if hashlib.sha256(data).hexdigest() != sums[path.name]:
+            raise Stop(f'{path.name} is damaged or was changed. Build or copy the images again.')
+        sizes[name] = len(data)
+    return {'folder': folder, 'bootloader': bootloader, 'build': build, 'sizes': sizes,
+            'all': hashlib.sha256('\n'.join(sorted(lines)).encode()).hexdigest()}
+
+
+def check_phone(phone):
+    """What every command needs."""
+    product = phone.ask('product')
+    if product != 'komodo':
+        raise Stop(f'This is not a Pixel 9 Pro XL (komodo) but "{product}".')
+    if phone.ask('is-userspace') == 'yes':
+        raise Stop('The phone is in "fastbootd". Choose "Reboot to bootloader" on its screen.')
+    slot = (phone.ask('current-slot') or '').lstrip('_')
+    if slot not in ('a', 'b'):
+        raise Stop('The phone does not tell which slot it uses.')
+    status = phone.ask('snapshot-update-status')
+    if status != 'none':
+        raise Stop('An Android update is not finished' if status else
+                   'The phone does not tell whether an Android update is finished')
+    return slot
+
+
+def check(phone, images, for_write):
+    """Go through all conditions, print them, and tell whether all are met."""
+    slot = check_phone(phone)
+    key = phone.key()
+    wanted = images['bootloader']
+    has = phone.ask('version-bootloader')
+    note(key, f'slot {slot}', {'bootloader': has, 'time': time.time()})
+    seen = read_notes()[key]
+    results = []
+
+    def line(ok, text, otherwise=''):
+        results.append(ok)
+        print(f'  {"yes" if ok else "NO "}  {text}')
+        if not ok and otherwise:
+            print(f'       {otherwise}')
+
+    print(f'The images are for {images["build"]}\n')
+    line(True, 'The five images are complete and unchanged')
+    line(True, 'The phone is a Pixel 9 Pro XL, and no Android update is under way')
+    for name in 'ab':
+        known = seen.get(f'slot {name}')
+        fresh = known and 0 <= time.time() - known['time'] < REMEMBER
+        text = f'Slot {name.upper()} has the bootloader of this Android build'
+        if not fresh:
+            line(False, text, f'Not known. Run "check" while the phone uses slot {name.upper()}; '
+                 'the README says how.')
+        else:
+            line(known['bootloader'] == wanted, text,
+                 f'It has {known["bootloader"]}, but {wanted} is needed.')
+    line(slot == 'a', 'Android on slot A is the one in use', 'The phone uses slot B now.')
+    line(phone.ask('unlocked') == 'yes', 'The bootloader is unlocked',
+         'Leave this for last: unlocking erases the phone.')
+    sizes = {name: phone.ask(f'partition-size:{name}_b') for name in IMAGES}
+    wrong = [name for name, size in sizes.items()
+             if not re.fullmatch(r'(0x)?[0-9a-fA-F]+', size or '') or
+             int(size, 16) != images['sizes'][name]]
+    line(not wrong, 'The images have the sizes of slot B\'s partitions',
+         f'Different or not told: {", ".join(wrong)}')
+    battery = phone.ask('battery-soc-ok')
+    if battery is None:
+        print('   ?   The phone does not tell about its battery. Charge it to at least half.')
+    else:
+        line(battery == 'yes', 'The battery is charged enough', 'Charge the phone first.')
+    print()
+    if for_write and not all(results):
+        raise Stop('The phone is not ready. Nothing was changed.')
+    return key, all(results)
+
+
+def confirm(words):
+    print(f'Type "{words}" to go on, anything else to stop.')
+    try:
+        answer = input('> ')
+    except EOFError:
+        answer = ''
+    if answer.strip().lower() != words:
+        raise Stop('Stopped. Nothing was changed.')
+
+
+def command_check(phone, images):
+    _, ready = check(phone, images, False)
+    print('Ready.' if ready else 'Not ready yet. Nothing was changed.')
+    return 0 if ready else 1
+
+
+def command_write(phone, images):
+    key, _ = check(phone, images, True)
+    print('This writes, in slot B only: ' + ', '.join(f'{name}_b' for name in IMAGES) + '.')
+    print('Slot A stays as it is and stays in use. Do not unplug the phone.')
+    confirm('write slot b')
+    note(key, 'written', None)
+    for name in IMAGES:
+        print(f'  {name}_b ...', end=' ', flush=True)
+        try:
+            phone.do(f'write {name}', images['folder'] / f'{name}.img')
+        except (Stop, KeyboardInterrupt) as error:
+            raise Stop(f'failed\n{error or "Interrupted."}\n\nSlot B is incomplete. The phone still '
+                       'uses slot A, so Android starts as before. Run "write" again.')
+        print('done')
+    note(key, 'written', images['all'])
+    print('\nWritten. The phone still uses slot A. "start" is the next step.')
+    return 0
+
+
+def command_start(phone, images):
+    key, _ = check(phone, images, True)
+    if read_notes()[key].get('written') != images['all']:
+        raise Stop('These images were not written to this phone from here. Run "write" first.')
+    print('This makes the phone start slot B: Denial\'s startup files instead of Android.')
+    print('To return, hold Power and Volume down until the bootloader screen shows,')
+    print('then run "flash-phone back".')
+    confirm('start slot b')
+    phone.do('use slot b')
+    if (phone.ask('current-slot') or '').lstrip('_') != 'b':
+        phone.do('use slot a')
+        raise Stop('The phone did not switch to slot B. It is set to slot A again.')
+    try:
+        phone.do('restart')
+    except Stop as error:
+        raise Stop(f'{error}\n\nThe phone is set to slot B but did not restart. '
+                   'Run "back" to return to Android.')
+    print('Started.')
+    return 0
+
+
+def command_back(phone, _):
+    check_phone(phone)
+    print('This makes the phone start slot A again, where Android is.')
+    print('If Denial\'s system was installed, Android\'s data is gone and it asks for a reset.')
+    confirm('back to android')
+    phone.do('use slot a')
+    phone.do('restart')
+    print('Started.')
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=('check', 'write', 'start', 'back'))
+    parser.add_argument('images', nargs='?')
+    parser.add_argument('--device')
+    options = parser.parse_args()
+    if (options.images is None) != (options.command == 'back'):
+        parser.error('"back" takes no folder, the others need the one with the images')
+    try:
+        images = read_images(options.images) if options.images else None
+        return globals()[f'command_{options.command}'](Phone(options.device), images)
+    except Stop as stop:
+        print(f'\n{stop}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
