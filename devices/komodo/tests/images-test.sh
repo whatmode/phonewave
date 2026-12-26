@@ -88,6 +88,17 @@ bluetooth_files() {
     grep -q ' nitrous$' "$base/modules.alias" && grep -q 'tty-ldisc-15 hci_uart$' "$base/modules.alias"
 }
 check 'Bluetooth has its drivers, firmware and program' bluetooth_files
+sound_files() {
+  local name
+  for name in aoc.bin cs35l41-dsp1-spk-prot.wmfw cs35l41-dsp1-spk-prot.bin R-cs35l41-dsp1-spk-prot.bin; do
+    [ -s "$base/firmware/$name" ] || { echo "     no $name"; return 1; }
+  done
+  # The driver that keeps the speakers off without their protection.
+  grep -aq 'no speaker protection: the amplifier stays off' "$base/snd-soc-cs35l41.ko" &&
+    [ -f "$base/aoc_alsa_dev.ko" ] && [ -x "$base/libexec/komodo-sound" ] &&
+    [ -f "$base/ucm2/conf.d/aoc-snd-card/aoc-snd-card.conf" ] && bash -n "$base/cs35l41-protection.conf"
+}
+check 'sound has its drivers, firmware and settings, and the speakers their lock' sound_files
 # The services: systemd reads them, and what they name is there.
 services() {
   local wants name file missing=0
@@ -106,7 +117,7 @@ services() {
   done
   return $missing
 }
-check 'systemd can start touch, Wi-Fi and Bluetooth' services
+check 'systemd can start touch, Wi-Fi, Bluetooth and sound' services
 if [ -e "$base/synaptics.img" ] || find "$base/firmware" -name 'synaptics*' | grep -q .; then
   echo 'FAIL no firmware for the touch chip is in the images'
   ok=1

@@ -1,0 +1,26 @@
+#!/bin/bash
+# Starts the sound processor (AoC). Google's driver waits until somebody names
+# its firmware; on Android a program called aocd does. The sound card follows by
+# itself, and with it Denial's cs35l41-protection for the speakers.
+set -eu
+settings=/usr/lib/modules/$(uname -r)/ucm2
+
+# Where PipeWire looks for the settings of this sound card. The system does not
+# know this phone, so they come with the boot image.
+folder=/usr/share/alsa/ucm2
+if [ -d "$folder" ]; then
+	mkdir -p "$folder/conf.d"
+	ln -sfn "$settings/conf.d/aoc-snd-card" "$folder/conf.d/aoc-snd-card"
+	ln -sfn "$settings/komodo" "$folder/komodo"
+fi
+
+for _ in {1..100}; do
+	for file in /sys/bus/platform/drivers/aoc/*/firmware; do
+		[ -e "$file" ] || continue
+		echo aoc.bin > "$file"
+		exit 0
+	done
+	sleep 0.1
+done
+echo 'the sound processor is not there' >&2
+exit 1

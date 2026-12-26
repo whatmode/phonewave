@@ -7,8 +7,8 @@ only writes files, and never calls fastboot.
 SOURCE_TREE   komodo-kernel's tree, synced and built.
 FACTORY_ZIP   Google's factory image of exactly the Android build on the
               phone. Sizes, headers and version numbers are read from it, and
-              the firmware of the GPU, Wi-Fi and Bluetooth goes from it into
-              the images. Google does not publish that anywhere else, so keep
+              the firmware of the GPU, Wi-Fi, Bluetooth and sound goes from it
+              into the images. Google does not publish that anywhere else, so keep
               the images to yourself.
 BUSYBOX       a static arm64 busybox.
 OUTPUT        a folder that does not exist yet.
@@ -137,6 +137,10 @@ def read_firmware(archive, work):
             sys.exit(f'{archive} has no Wi-Fi firmware {kind}*')
     for name in wifi:
         copy(f'/firmware/{name}', name)
+    # Sound: its processor, and the speakers' protection with this model's tuning.
+    copy('/firmware/aoc.bin', 'aoc.bin')
+    for name in ['cs35l41-dsp1-spk-prot.wmfw', 'cs35l41-dsp1-spk-prot.bin', 'R-cs35l41-dsp1-spk-prot.bin']:
+        copy(f'/firmware/{name}', name)
     copy(f'/firmware/brcm/{BLUETOOTH_FIRMWARE}', f'brcm/{BLUETOOTH_FIRMWARE}')
     run('debugfs', '-R', f'dump /etc/bluetooth/firmware_config.json {work}/bluetooth.json', vendor)
     named = {c['firmware_file_name'] for c in json.loads((work / 'bluetooth.json').read_text())['firmware_configs']}
@@ -261,7 +265,7 @@ def main(tree, factory, busybox, output, dropbear=None):
         drop(base, release, root, later)
         shutil.copytree(HERE / 'tail', base, symlinks=True, dirs_exist_ok=True)
         shutil.copytree(stock / 'firmware', base / 'firmware')
-        (base / 'libexec').mkdir()
+        (base / 'libexec').mkdir(exist_ok=True)
         run('aarch64-linux-gnu-gcc', '-static', '-O2', '-s', '-Wall', '-Wextra', '-Werror',
             '-o', base / 'libexec/komodo-bluetooth', HERE.parent / 'bluetooth/komodo-bluetooth.c')
         if not (base / 'panthor.ko').exists():

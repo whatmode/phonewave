@@ -101,8 +101,6 @@ int main(void)
 	if (!ok)
 		printf("startup-test: userdata: %s\n", strerror(errno));
 	result("the system can write to userdata", ok);
-	snprintf(path, sizeof(path), "/usr/lib/modules/%s/snd-soc-cs35l41.ko", name.release);
-	result("the speaker amplifier driver is not there", access(path, F_OK));
 	fd = open("/proc/modules", O_RDONLY);
 	int lines = 0, n;
 	while ((n = read(fd, text, sizeof(text))) > 0)

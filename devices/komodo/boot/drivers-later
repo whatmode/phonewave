@@ -8,13 +8,8 @@ mali_pixel
 mali_kutf
 mali_kutf_clk_rate_trace_test_portal
 
-# Sound: the speaker amplifiers must not run without their protection.
-snd-soc-cs35l41
-snd-soc-cs35l41-i2c
-snd-soc-cs35l41-spi
-snd-soc-wm-adsp
+# Vibration by sound: goes with the vibration motor below.
 snd-soc-cs40l26
-aoc_alsa_dev
 
 # Tunes Wi-Fi together with Android's power service, which is not here.
 wlan_ptracker

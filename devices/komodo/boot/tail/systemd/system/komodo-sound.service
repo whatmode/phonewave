@@ -1,0 +1,8 @@
+[Unit]
+Description=Sound processor
+After=komodo-driver@syna_touch.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/modules/%v/libexec/komodo-sound

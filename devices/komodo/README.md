@@ -50,7 +50,7 @@ devices/komodo/boot/build-images SOURCE_TREE FACTORY_ZIP BUSYBOX OUTPUT
 It writes `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot` and `dtbo`,
 and never calls fastboot. `FACTORY_ZIP` is Google's factory image of exactly
 the Android build on the phone: sizes and version numbers come from it, and the
-firmware of the GPU, Wi-Fi and Bluetooth. Google publishes that nowhere else, so
+firmware of the GPU, Wi-Fi, Bluetooth and sound. Google publishes that nowhere else, so
 do not pass the images on. `init_boot` is this repository's and not
 Denial's download, which cannot run on Linux 6.1.
 
@@ -59,7 +59,8 @@ Denial's download, which cannot run on Linux 6.1.
 | `boot/cmdline` | the kernel command line |
 | `boot/drivers-later` | which drivers stay out for now, and why |
 | `boot/tail/phone.conf` | which services of Denial's system start |
-| `boot/tail/systemd/system` | what starts touch, Wi-Fi and Bluetooth |
+| `boot/tail/systemd/system` | what starts touch, Wi-Fi, Bluetooth and sound |
+| `boot/tail/ucm2` | the sound card's settings |
 
 ## Flash
 
@@ -113,6 +114,21 @@ installer works without it. If it fails, look for `panthor` in the kernel log.
 
 If one is missing, look at `systemctl status komodo-bluetooth
 'komodo-driver@*'` and the kernel log.
+
+## Sound
+
+- `komodo-sound` starts the sound processor (AoC) by naming its firmware to
+  Google's driver, as a program called `aocd` does on Android.
+- Denial's `cs35l41-protection` then gives both speaker amplifiers their
+  protection, with this phone's calibration from the `persist` partition, which
+  is only read. `boot/tail/cs35l41-protection.conf` tells it about this phone.
+- Programs see the speakers only when that has worked, and the kernel keeps the
+  amplifiers off without it. The microphones do not depend on it.
+- The settings are those of Android for this phone. The earpiece is left for
+  calls.
+
+If there is no sound, look at `systemctl status komodo-sound
+'cs35l41-protection@*'`.
 
 ## Test
 
