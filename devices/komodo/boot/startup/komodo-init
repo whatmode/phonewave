@@ -1,0 +1,109 @@
+#!/bin/busybox sh
+# The first program on the Pixel 9 Pro XL, before Denial's own early
+# userspace. The kernel command line names it (rdinit=/komodo-init); it lies in
+# the vendor_kernel_boot ramdisk, next to Google's startup drivers.
+#
+# Denial expects storage and USB to be part of the kernel. In Google's kernel
+# they are modules, so this loads them, writes down what appeared, and starts
+# Denial's /init, whatever happened: its rescue can still help.
+#
+# It writes to no partition, and makes every one except userdata read-only for
+# everything that runs later. Some hold what makes this phone this phone: the
+# IMEI and serial numbers (devinfo, efs), calibration (persist), the bootloader.
+bb=/bin/busybox
+base=/lib/modules/$($bb uname -r)
+report=/komodo-report
+
+$bb mkdir -p /proc /sys /dev
+$bb mount -t proc proc /proc
+$bb mount -t sysfs sysfs /sys
+$bb mount -t devtmpfs devtmpfs /dev
+say() {
+	echo "komodo-init: $*" > /dev/kmsg
+	echo "$*" >> $report
+}
+count() { $bb ls "$1" 2>/dev/null | $bb grep -c "$2"; }
+
+say "started on $($bb uname -r)"
+# Android keeps modprobe elsewhere; this is where the kernel looks for it
+# when it needs a driver later on.
+echo /sbin/modprobe > /proc/sys/kernel/modprobe
+
+loaded=0 failed=0
+while read -r module; do
+	if error=$($bb insmod "$base/$module" 2>&1); then
+		loaded=$((loaded + 1))
+	else
+		failed=$((failed + 1))
+		say "FAILED ${module##*/}: ${error##*: }"
+	fi
+done < /komodo-modules
+say "drivers: $loaded loaded, $failed failed"
+
+# Storage reports in a moment after its driver, one disk after the other. Go
+# on once both partitions that matter are there and nothing new came for 2 s.
+partitions() { $bb ls /sys/class/block 2>/dev/null | $bb grep -c '^sd'; }
+has() { $bb grep -qsx "PARTNAME=$1" /sys/class/block/sd*/uevent; }
+before=-1 quiet=0
+for i in $($bb seq 40); do
+	now=$(partitions)
+	if [ "$now" = "$before" ]; then quiet=$((quiet + 1)); else quiet=0; fi
+	before=$now
+	[ $quiet -ge 4 ] && has userdata && has devinfo && break
+	$bb usleep 500000
+done
+has devinfo || say "WARNING no devinfo partition appeared"
+
+# The read-only mark lasts until the phone restarts. The kernel then refuses
+# every write to the partition that a program makes. Root can lift the mark, so
+# it stops accidents, not attacks.
+#
+# A mark on a whole disk covers all its partitions. The disk that holds
+# userdata can therefore have none; its own device file, through which every
+# partition could be written, goes away instead.
+protected=0 open=0 hidden=
+for block in /sys/class/block/sd*; do
+	[ -e "$block" ] || continue
+	$bb grep -qx PARTNAME=userdata "$block/uevent" && continue
+	device=/dev/${block##*/}
+	if $bb grep -qsx PARTNAME=userdata "$block"/sd*/uevent; then
+		$bb rm -f "$device"
+		hidden=$device
+		continue
+	fi
+	$bb blockdev --setro "$device"
+	if [ "$($bb blockdev --getro "$device")" = 1 ]; then
+		protected=$((protected + 1))
+	else
+		open=$((open + 1))
+		say "WARNING $device is not write-protected"
+	fi
+done
+[ -z "$hidden" ] || [ ! -e "$hidden" ] || { open=$((open + 1)); say "WARNING $hidden is still there"; }
+say "write protection: $protected on, $open failed, ${hidden:-no disk} hidden"
+for block in /sys/class/block/sd*; do
+	$bb grep -qsx PARTNAME=userdata "$block/uevent" || continue
+	[ "$($bb blockdev --getro "/dev/${block##*/}")" = 0 ] && say "userdata can be written" ||
+		say "WARNING userdata is read-only: the system cannot start properly"
+done
+
+# What the rest of the port depends on, all in one go.
+say "storage: $(count /sys/class/block '^sd[a-z]*$') disks, $(count /sys/class/block '^sd[a-z]*[0-9]') partitions"
+say "usb: $(count /sys/class/udc .) device controllers"
+say "display: $(count /sys/class/drm '^card[0-9]*$') cards, $(count /sys/class/drm '^card.*-') connectors"
+say "backlight: $(count /sys/class/backlight .)"
+for name in /sys/class/input/input*/name; do
+	[ -r "$name" ] && say "input: $($bb cat "$name")"
+done
+$bb mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null &&
+	while read -r device reason; do
+		say "still waiting: $device $reason"
+	done < /sys/kernel/debug/devices_deferred
+$bb umount /sys/kernel/debug 2>/dev/null
+say "starting Denial's /init"
+
+# Denial mounts these itself.
+$bb umount /dev
+$bb umount /sys
+$bb umount /proc
+exec /init
