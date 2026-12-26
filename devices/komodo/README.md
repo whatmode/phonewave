@@ -108,8 +108,8 @@ installer works without it. If it fails, look for `panthor` in the kernel log.
 - **Bluetooth**: a closed program starts the chip on Android.
   `bluetooth/komodo-bluetooth.c` does it here: power on, send the firmware, set
   the phone's address, and hand the serial port to Linux. The firmware goes into
-  the chip's memory and is gone when the power is. The chip does not sleep yet,
-  so Bluetooth costs more battery than on Android.
+  the chip's memory and is gone when the power is. It stays between Linux and
+  the chip to drive the wire that lets the chip sleep.
 
 If one is missing, look at `systemctl status komodo-bluetooth
 'komodo-driver@*'` and the kernel log.

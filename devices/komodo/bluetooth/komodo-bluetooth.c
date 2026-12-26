@@ -7,8 +7,13 @@
  *
  *   1. turns the power off and on,
  *   2. raises the serial speed and sends the firmware, record by record,
- *   3. gives the chip the phone's own Bluetooth address,
- *   4. gives the serial port to the kernel, where it becomes hci0.
+ *   3. gives the chip the phone's own Bluetooth address and lets it sleep,
+ *   4. passes everything on between the chip and the kernel's hci0.
+ *
+ * It stays in the middle because of the sleep: the chip only listens while its
+ * "wake" wire is up, and Linux does not know that wire. So before anything goes
+ * to the chip this raises it, and drops it after a quiet moment. The chip wakes
+ * the phone by itself, over a wire that the nitrous driver watches.
  *
  * It then watches the switch: when airplane mode turns the power off it lets
  * hci0 go, and starts over when the power comes back. The commands are those
@@ -17,6 +22,7 @@
  *
  *   komodo-bluetooth PORT FIRMWARE [ADDRESS_FILE]
  */
+#define _GNU_SOURCE
 #include <asm/termbits.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -34,15 +40,19 @@
 #define SWITCH "nitrous_bluetooth"
 #define FAST 4000000
 #define SLOW 115200
+#define QUIET_MS 200
+#define PROC "/proc/bluetooth/sleep/"
 /* linux/tty.h and the kernel's hci_uart.h; neither is a public header. */
 #define N_HCI 15
 #define HCIUARTSETPROTO _IOW('U', 200, int)
 #define HCI_UART_H4 0
 
 enum { RESET = 0x0c03, SET_ADDRESS = 0xfc01, SET_SPEED = 0xfc18,
-       START_DOWNLOAD = 0xfc2e, LAUNCH = 0xfc4e };
+       SET_SLEEP = 0xfc27, START_DOWNLOAD = 0xfc2e, LAUNCH = 0xfc4e };
 
-static int port = -1;
+static int port = -1;		/* the chip */
+static int near = -1, far = -1;	/* a pseudo terminal: ours, and the kernel's end */
+static int wake = -1;		/* the chip's wake wire, or -1 if it never sleeps */
 static volatile sig_atomic_t ending;
 
 static void end(int signal)
@@ -178,10 +188,103 @@ static int load(const uint8_t *firmware, long size)
 	return records;
 }
 
+static int put(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	int bad = fd < 0 || write(fd, text, 1) != 1;
+
+	if (bad)
+		fail(path);
+	if (fd >= 0)
+		close(fd);
+	return bad ? -1 : 0;
+}
+
+/* Gives the kernel one end of a pseudo terminal, where hci0 appears. */
+static int join(void)
+{
+	int unlock = 0, number, discipline = N_HCI;
+	struct termios2 t;
+	char path[32];
+
+	near = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (near < 0 || ioctl(near, TIOCSPTLCK, &unlock) || ioctl(near, TIOCGPTN, &number))
+		return -1;
+	snprintf(path, sizeof(path), "/dev/pts/%d", number);
+	far = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (far < 0 || ioctl(far, TCGETS2, &t))
+		return -1;
+	t.c_iflag = t.c_oflag = t.c_lflag = 0;	/* bytes, not text */
+	return ioctl(far, TCSETS2, &t) || ioctl(far, TIOCSETD, &discipline) ||
+	       ioctl(far, HCIUARTSETPROTO, HCI_UART_H4) ? -1 : 0;
+}
+
+static int copy(int from, int to)
+{
+	uint8_t data[4096];
+	ssize_t n = read(from, data, sizeof(data)), sent = 0, m;
+
+	while (sent < n) {
+		m = write(to, data + sent, n - sent);
+		if (m < 0)
+			return -1;
+		sent += m;
+	}
+	return n > 0 ? 0 : -1;
+}
+
+/* Passes bytes on until the power goes off or somebody ends the program. */
+static int pass_on(int events, uint32_t number)
+{
+	struct pollfd p[3] = { { .fd = near, .events = POLLIN }, { .fd = port, .events = POLLIN },
+			       { .fd = events, .events = POLLIN } };
+	int awake = 0;
+
+	while (!ending) {
+		int n = poll(p, 3, awake ? QUIET_MS : 10000);
+
+		if (n < 0)
+			continue;	/* a signal */
+		if (!n && !awake)
+			continue;
+		if (!n) {
+			/* The last byte has to be out before the wire drops. */
+			ioctl(port, TCSBRK, 1);
+			if (write(wake, "0", 1) != 1)
+				return fail("the chip's wake wire");
+			awake = 0;
+			continue;
+		}
+		if (p[2].revents) {
+			struct rfkill_event e;
+			ssize_t size = read(events, &e, sizeof(e));
+
+			if (size < (ssize_t)RFKILL_EVENT_SIZE_V1)
+				return fail("/dev/rfkill");
+			if (e.idx == number && (e.op == RFKILL_OP_DEL || e.soft || e.hard))
+				return 0;
+		}
+		if (p[0].revents) {
+			if (wake >= 0 && !awake) {
+				if (write(wake, "1", 1) != 1)
+					return fail("the chip's wake wire");
+				awake = 1;
+			}
+			if (copy(near, port))
+				return fail("to the chip");
+		}
+		if (p[1].revents && copy(port, near))
+			return fail("from the chip");
+	}
+	return 0;
+}
+
 static int start(const char *path, const uint8_t *firmware, long size, const char *address_file)
 {
 	uint8_t address[6];
-	int records, discipline = N_HCI;
+	/* Google's values: sleep by the wire, which is up to wake, in both ways. */
+	const uint8_t sleep_mode[12] = { 1, 1, 1, 1, 1, 1, 1 };
+	int records;
 
 	port = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
 	if (port < 0)
@@ -201,7 +304,12 @@ static int start(const char *path, const uint8_t *firmware, long size, const cha
 		fprintf(stderr, "the phone's Bluetooth address is not known; the chip keeps its own\n");
 	else if (command(SET_ADDRESS, address, 6, 1000))
 		return -1;
-	if (ioctl(port, TIOCSETD, &discipline) || ioctl(port, HCIUARTSETPROTO, HCI_UART_H4))
+	if (command(SET_SLEEP, sleep_mode, sizeof(sleep_mode), 1000) || put(PROC "lpm", "1") ||
+	    (wake = open(PROC "btwrite", O_WRONLY | O_CLOEXEC)) < 0) {
+		fprintf(stderr, "the chip will not sleep\n");
+		put(PROC "lpm", "0");
+	}
+	if (join())
 		return fail("handing over to the kernel");
 	printf("firmware loaded, %d records; Bluetooth is ready\n", records);
 	return 0;
@@ -211,11 +319,17 @@ static void stop(void)
 {
 	int plain = 0;
 
-	if (port < 0)
-		return;
-	ioctl(port, TIOCSETD, &plain);	/* hci0 goes away */
-	close(port);
-	port = -1;
+	if (far >= 0) {
+		ioctl(far, TIOCSETD, &plain);	/* hci0 goes away */
+		close(far);
+	}
+	if (near >= 0)
+		close(near);
+	if (wake >= 0)
+		close(wake);
+	if (port >= 0)
+		close(port);
+	port = near = far = wake = -1;
 }
 
 /* The number of the chip's power switch among the phone's. */
@@ -368,11 +482,14 @@ int main(int argc, char **argv)
 		events = open("/dev/rfkill", O_RDONLY | O_CLOEXEC);
 		if (events < 0)
 			return fail("/dev/rfkill"), 1;
-		if (wait_for(events, number, 0))
+		bad = bad ? wait_for(events, number, 0) : pass_on(events, number);
+		stop();
+		if (bad) {
+			set_power(number, 0);
 			return 1;
+		}
 		if (!ending)
 			printf("the power is off\n");
-		stop();
 		if (wait_for(events, number, 1))
 			return 1;
 		close(events);
