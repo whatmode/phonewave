@@ -82,7 +82,8 @@ int main(void)
 	result("it belongs to this kernel", !access(path, R_OK));
 	snprintf(path, sizeof(path), "/usr/lib/modules/%s/systemd", name.release);
 	if (!access(path, F_OK))
-		result("units from it are in place", !access("/run/systemd/system/komodo-test.service", R_OK));
+		result("units from it are in place",
+		       !access("/run/systemd/system/multi-user.target.wants/komodo-bluetooth.service", R_OK));
 	fd = open("/sys/module/firmware_class/parameters/path", O_RDONLY);
 	if (read(fd, text, sizeof(text) - 1) < 0)
 		text[0] = 0;

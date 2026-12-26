@@ -46,8 +46,8 @@ PHONEWAVE_VAULT=$work/vault PHONEWAVE_KERNEL=$tree/aosp "$image/init-boot" init_
 cat vendor.lz4 init_boot.lz4 > initrd
 
 # boot: header, kernel, then the EROFS image on the next page.
-mkdir -p "tail/$release/systemd/system"
-touch "tail/$release/phone.conf" "tail/$release/systemd/system/komodo-test.service"
+mkdir -p "tail/$release"
+cp -a "$startup/../tail/." "tail/$release/"
 mkfs.erofs --quiet tail.erofs tail > /dev/null
 lz4 -q -l -9 "$dist/Image" kernel.lz4
 python3 "$tree/tools/mkbootimg/mkbootimg.py" --header_version 4 --kernel kernel.lz4 --output boot.img

@@ -49,9 +49,9 @@ devices/komodo/boot/build-images SOURCE_TREE FACTORY_ZIP BUSYBOX OUTPUT
 
 It writes `boot`, `init_boot`, `vendor_boot`, `vendor_kernel_boot` and `dtbo`,
 and never calls fastboot. `FACTORY_ZIP` is Google's factory image of exactly
-the Android build on the phone: sizes and version numbers come from it, and one
-file, the GPU's firmware. Google publishes that nowhere else, so do not pass
-the images on. `init_boot` is this repository's and not
+the Android build on the phone: sizes and version numbers come from it, and the
+firmware of the GPU, Wi-Fi and Bluetooth. Google publishes that nowhere else, so
+do not pass the images on. `init_boot` is this repository's and not
 Denial's download, which cannot run on Linux 6.1.
 
 | File | What it decides |
@@ -59,6 +59,7 @@ Denial's download, which cannot run on Linux 6.1.
 | `boot/cmdline` | the kernel command line |
 | `boot/drivers-later` | which drivers stay out for now, and why |
 | `boot/tail/phone.conf` | which services of Denial's system start |
+| `boot/tail/systemd/system` | what starts touch, Wi-Fi and Bluetooth |
 
 ## Flash
 
@@ -96,6 +97,22 @@ The note about slot B is good for 24 hours, as an update may replace it.
 Panthor, from komodo-kernel, replaces Google's driver. It is not among the
 startup drivers: the installed system loads it when it finds the GPU, so the
 installer works without it. If it fails, look for `panthor` in the kernel log.
+
+## Touch, Wi-Fi and Bluetooth
+
+- **Touch**: Google's driver, with two small changes in komodo-kernel. The
+  touch chip keeps the firmware that Android gave it, and the images hold none.
+- **Wi-Fi**: Google's driver and firmware. The driver picks its files by the
+  version of the chip, so the images have those of all three. The phone's own
+  address comes from the bootloader.
+- **Bluetooth**: a closed program starts the chip on Android.
+  `bluetooth/komodo-bluetooth.c` does it here: power on, send the firmware, set
+  the phone's address, and hand the serial port to Linux. The firmware goes into
+  the chip's memory and is gone when the power is. The chip does not sleep yet,
+  so Bluetooth costs more battery than on Android.
+
+If one is missing, look at `systemctl status komodo-bluetooth
+'komodo-driver@*'` and the kernel log.
 
 ## Test
 

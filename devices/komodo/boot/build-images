@@ -6,9 +6,10 @@ only writes files, and never calls fastboot.
 
 SOURCE_TREE   komodo-kernel's tree, synced and built.
 FACTORY_ZIP   Google's factory image of exactly the Android build on the
-              phone. Sizes, headers and version numbers are read from it. One
-              file of it goes into the images: the GPU's firmware. Google does
-              not publish that anywhere else, so keep the images to yourself.
+              phone. Sizes, headers and version numbers are read from it, and
+              the firmware of the GPU, Wi-Fi and Bluetooth goes from it into
+              the images. Google does not publish that anywhere else, so keep
+              the images to yourself.
 BUSYBOX       a static arm64 busybox.
 OUTPUT        a folder that does not exist yet.
 DROPBEAR      a static arm64 dropbearmulti, for SSH in the rescue. Without it
@@ -24,6 +25,7 @@ Needs lz4, cpio, depmod, debugfs, mkfs.erofs and aarch64-linux-gnu-gcc.
 """
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -45,6 +47,8 @@ BOARD = (0x60806, 0x10000)
 # Panthor looks for.
 GPU_FIRMWARE = 'mali_csffw-r54p3.bin'
 PANTHOR_FIRMWARE = 'firmware/arm/mali/arch11.8/mali_csffw.bin'
+# Bluetooth's, which boot/tail's komodo-bluetooth.service names.
+BLUETOOTH_FIRMWARE = 'BCM_200.hcd'
 # The drivers the kernel loads by itself, before any program runs, when the
 # bootloader turned the memory guard on. Google's device tree names them.
 EARLY = ['exynos-pd', 'pkvm_s2mpu-v9']
@@ -87,12 +91,7 @@ def read_factory(archive, work, tools):
                 images.extract(f'{name}.img', work)
             images.extract('vendor.img', work)
             wants = images.read('android-info.txt').decode()
-    run('debugfs', '-R', f'dump /firmware/{GPU_FIRMWARE} {work}/gpu-firmware', work / 'vendor.img')
-    (work / 'vendor.img').unlink()
-    # debugfs reports no error for a file that is not there.
-    firmware = work / 'gpu-firmware'
-    if not firmware.exists() or firmware.read_bytes()[:4] != bytes.fromhex('6e3af1c3'):
-        sys.exit(f'{archive} has no GPU firmware {GPU_FIRMWARE}')
+    read_firmware(archive, work)
     facts = {}
     for name in IMAGES:
         path = work / f'{name}.img'
@@ -111,6 +110,39 @@ def read_factory(archive, work, tools):
     facts['os_version'] = dict(facts['init_boot']['props'])['com.android.build.init_boot.os_version']
     facts['patch'] = dict(facts['init_boot']['props'])['com.android.build.init_boot.security_patch']
     return facts
+
+
+def read_firmware(archive, work):
+    """Copies what the drivers load into chips from the stock vendor partition."""
+    vendor = work / 'vendor.img'
+
+    def names(folder):
+        return [l.split('/')[5] for l in run('debugfs', '-R', f'ls -p {folder}', vendor).decode().splitlines() if l]
+
+    def copy(source, target):
+        target = work / 'firmware' / target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        run('debugfs', '-R', f'dump {source} {target}', vendor)
+        # debugfs reports no error for a file that is not there.
+        if not target.exists() or not target.stat().st_size:
+            sys.exit(f'{archive} has no {source}')
+        return target.read_bytes()
+
+    if copy(f'/firmware/{GPU_FIRMWARE}', PANTHOR_FIRMWARE.removeprefix('firmware/'))[:4] != bytes.fromhex('6e3af1c3'):
+        sys.exit(f'{GPU_FIRMWARE} is no GPU firmware')
+    # The driver picks its files by the chip it finds, so it gets all of them.
+    wifi = [n for n in names('/firmware') if re.match(r'(fw_)?bcmdhd', n)]
+    for kind in ['fw_bcmdhd.bin_4390', 'bcmdhd.cal_', 'bcmdhd_clm.blob_4390', 'bcmdhd_txcap.blob_4390']:
+        if not any(n.startswith(kind) for n in wifi):
+            sys.exit(f'{archive} has no Wi-Fi firmware {kind}*')
+    for name in wifi:
+        copy(f'/firmware/{name}', name)
+    copy(f'/firmware/brcm/{BLUETOOTH_FIRMWARE}', f'brcm/{BLUETOOTH_FIRMWARE}')
+    run('debugfs', '-R', f'dump /etc/bluetooth/firmware_config.json {work}/bluetooth.json', vendor)
+    named = {c['firmware_file_name'] for c in json.loads((work / 'bluetooth.json').read_text())['firmware_configs']}
+    if named != {BLUETOOTH_FIRMWARE}:
+        sys.exit(f'Google now uses other Bluetooth firmware: {named}')
+    vendor.unlink()
 
 
 def ramdisk(root, output):
@@ -227,10 +259,11 @@ def main(tree, factory, busybox, output, dropbear=None):
         root = work / 'system'
         base = collect_drivers(dist, release, root)
         drop(base, release, root, later)
-        shutil.copytree(HERE / 'tail', base, dirs_exist_ok=True)
-        gpu = base / PANTHOR_FIRMWARE
-        gpu.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(stock / 'gpu-firmware', gpu)
+        shutil.copytree(HERE / 'tail', base, symlinks=True, dirs_exist_ok=True)
+        shutil.copytree(stock / 'firmware', base / 'firmware')
+        (base / 'libexec').mkdir()
+        run('aarch64-linux-gnu-gcc', '-static', '-O2', '-s', '-Wall', '-Wextra', '-Werror',
+            '-o', base / 'libexec/komodo-bluetooth', HERE.parent / 'bluetooth/komodo-bluetooth.c')
         if not (base / 'panthor.ko').exists():
             sys.exit(f'{dist} has no panthor.ko; build it with komodo-kernel/build.sh')
         drivers = len(list(base.rglob('*.ko')))

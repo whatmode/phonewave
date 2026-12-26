@@ -16,8 +16,7 @@ snd-soc-wm-adsp
 snd-soc-cs40l26
 aoc_alsa_dev
 
-# Wi-Fi: needs its firmware.
-bcmdhd4390
+# Tunes Wi-Fi together with Android's power service, which is not here.
 wlan_ptracker
 
 # Vibration: needs its firmware.

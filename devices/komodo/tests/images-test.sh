@@ -71,6 +71,48 @@ else
   echo 'FAIL the GPU has its driver and firmware'
   ok=1
 fi
+check() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; ok=1; fi; }
+# Wi-Fi's driver looks for files by the version of the chip it finds.
+wifi_files() {
+  local version
+  [ -f "$base/bcmdhd4390.ko" ] || return 1
+  for version in a0 b0 b1; do
+    for name in fw_bcmdhd.bin bcmdhd.cal bcmdhd_clm.blob bcmdhd_txcap.blob; do
+      [ -s "$base/firmware/${name}_4390_$version" ] || { echo "     no ${name}_4390_$version"; return 1; }
+    done
+  done
+}
+check 'Wi-Fi has its driver and firmware' wifi_files
+bluetooth_files() {
+  [ -s "$base/firmware/brcm/BCM_200.hcd" ] && [ -x "$base/libexec/komodo-bluetooth" ] &&
+    grep -q ' nitrous$' "$base/modules.alias" && grep -q 'tty-ldisc-15 hci_uart$' "$base/modules.alias"
+}
+check 'Bluetooth has its drivers, firmware and program' bluetooth_files
+# The services: systemd reads them, and what they name is there.
+services() {
+  local wants name file missing=0
+  mkdir -p unit-root/usr/{bin,lib/systemd,lib/modules}
+  cp -a "$base/systemd/system" unit-root/usr/lib/systemd/system
+  cp -a "$base" "unit-root/usr/lib/modules/$(uname -r)"
+  printf '#!/bin/sh\n' > unit-root/usr/bin/modprobe
+  chmod +x unit-root/usr/bin/modprobe
+  for wants in "$base"/systemd/system/*.wants/*; do
+    name=${wants##*/}
+    [ -L "$wants" ] && [ -e "$wants" ] || { echo "     $name is no link to a service"; missing=1; }
+    case $name in
+      komodo-driver@*) file=${name#*@}; [ -f "$base/${file%.service}.ko" ] || { echo "     no driver for $name"; missing=1; } ;;
+    esac
+    ! systemd-analyze verify --man=no --root=unit-root "$name" 2>&1 | grep -F komodo- || missing=1
+  done
+  return $missing
+}
+check 'systemd can start touch, Wi-Fi and Bluetooth' services
+if [ -e "$base/synaptics.img" ] || find "$base/firmware" -name 'synaptics*' | grep -q .; then
+  echo 'FAIL no firmware for the touch chip is in the images'
+  ok=1
+else
+  echo 'PASS no firmware for the touch chip is in the images'
+fi
 expect 'komodo-init ran from the images' '^komodo-init: started on '
 expect 'the memory guard is on' '^komodo-init: guard: .*Protected .* mode initialized successfully$'
 if grep -qE 'Failed to load pkvm module pkvm_s2mpu|Failed to load s2mpu el2|FAILED (pkvm-s2mpu-v9|samsung_iommu_v9)' text; then
