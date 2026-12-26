@@ -807,7 +807,7 @@ static void *control(void *arg)
 #define GUID_NAME "DeviceInterfaceGUID"
 #define GUID_VALUE "{F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}"
 
-static const struct {
+static struct {
 	struct usb_functionfs_descs_head_v2 header;
 	__le32 fs_count, hs_count, ss_count, os_count;
 	struct {
@@ -853,6 +853,18 @@ static const struct {
 		  .dwPropertyDataLength = sizeof GUID_VALUE, .data = GUID_VALUE },
 };
 
+// Older kernels, such as the Pixel 9's 6.1, only take the OS descriptors with
+// the version 0x0001 and refuse the right one.
+static int write_descriptors(int ep0)
+{
+	if (write(ep0, &descriptors, sizeof descriptors) == sizeof descriptors)
+		return 1;
+	if (errno != EINVAL)
+		return 0;
+	descriptors.compat_header.bcdVersion = descriptors.prop_header.bcdVersion = 0x0001;
+	return write(ep0, &descriptors, sizeof descriptors) == sizeof descriptors;
+}
+
 static const struct {
 	struct usb_functionfs_strings_head header;
 	struct {
@@ -879,7 +891,7 @@ int main(int argc, char **argv)
 	find_slot();
 	snprintf(path, sizeof path, "%s/ep0", argv[1]);
 	ep0 = open(path, O_RDWR | O_CLOEXEC);
-	if (ep0 < 0 || write(ep0, &descriptors, sizeof descriptors) != sizeof descriptors ||
+	if (ep0 < 0 || !write_descriptors(ep0) ||
 	    write(ep0, &strings, sizeof strings) != sizeof strings) {
 		perror("fastboot: descriptors");
 		return 1;
