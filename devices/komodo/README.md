@@ -143,8 +143,10 @@ what is different on this phone:
 - `google-modem-wwan`, from komodo-kernel, gives Google's modem driver the
   interface that Denial's programs expect.
 - `boot/tail/dmail/device.toml` and `rfsd.conf` say where things are.
-- `boot/tail/ucm2/komodo/VoiceCall.conf` is the sound of a call. Its volume cannot
-  be changed yet, and neither can it be muted.
+- `boot/tail/ucm2/komodo/VoiceCall.conf` is the sound of a call: which speaker,
+  the volume, mute, and what the echo canceller needs. komodo-kernel's driver
+  sends the echo canceller Android's own tuning for each speaker, `HANDSET.dat`
+  and `HANDSFREE.dat`, which come from the factory image too.
 
 The partitions with the IMEI and the calibration are only read. What the modem
 saves goes to `/var/lib/rfsd`.
@@ -152,7 +154,24 @@ saves goes to `/var/lib/rfsd`.
 The messages between phone and modem are not published. They are known from
 Denial's driver for the Pixel 6, and from reading what `cbd` sends.
 
+If the other side hears itself, look for `call tuning` and `Handsfree` in the
+kernel log, and for `holding hw` in `journalctl --user -u callaudio`.
+
 If there is no network, look at `systemctl status komodo-modem dmail 'rfsd@*'`.
+
+## Sleep
+
+With the screen off the processor already rests in its deep idle states. Full
+sleep, which saves more, stays off: only the phone's own drivers can show whether
+it comes back from it. This tries it carefully, once everything else works:
+
+```sh
+sudo /usr/lib/modules/$(uname -r)/libexec/sleep-test
+```
+
+It rehearses step by step, then sleeps for 20 seconds, writes down each step
+before it starts, and says how to turn sleep on if it worked. It changes no
+setting itself.
 
 ## Test
 
@@ -160,13 +179,15 @@ If there is no network, look at `systemctl status komodo-modem dmail 'rfsd@*'`.
 devices/komodo/tests/images-test.sh IMAGES SOURCE_TREE
 devices/komodo/tests/startup-test.sh SOURCE_TREE BUSYBOX
 devices/komodo/tests/flash-test
+devices/komodo/tests/sleep-test.sh SOURCE_TREE TOOLS
 ```
 
 The first starts the built images themselves and tries to write to every
 protected partition. The second needs no images.
 The third tests `flash-phone` with the real fastboot and a pretend phone.
+The last runs `sleep-test` on the real kernel, without the phone's drivers.
 
-It runs all three startup steps in an emulator, from a disk with the phone's partition
+The second runs all three startup steps in an emulator, from a disk with the phone's partition
 names and 4096-byte sectors. The emulator is no Pixel: generic drivers stand
 in for the phone's, and it has no USB device port, so fastboot is only tested
 up to the point where the kernel accepts it.

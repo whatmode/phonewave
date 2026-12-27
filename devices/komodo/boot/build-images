@@ -141,6 +141,10 @@ def read_firmware(archive, work):
     copy('/firmware/aoc.bin', 'aoc.bin')
     for name in ['cs35l41-dsp1-spk-prot.wmfw', 'cs35l41-dsp1-spk-prot.bin', 'R-cs35l41-dsp1-spk-prot.bin']:
         copy(f'/firmware/{name}', name)
+    # The echo canceller's tuning for each speaker, which the driver sends in calls.
+    for name in ['HANDSET.dat', 'HANDSFREE.dat']:
+        if copy(f'/etc/aoc/{name}', f'google/komodo-aoc/{name}')[:6] != b'FV_SAM':
+            sys.exit(f'{name} is no tuning file')
     copy(f'/firmware/brcm/{BLUETOOTH_FIRMWARE}', f'brcm/{BLUETOOTH_FIRMWARE}')
     run('debugfs', '-R', f'dump /etc/bluetooth/firmware_config.json {work}/bluetooth.json', vendor)
     named = {c['firmware_file_name'] for c in json.loads((work / 'bluetooth.json').read_text())['firmware_configs']}

@@ -99,6 +99,36 @@ sound_files() {
     [ -f "$base/ucm2/conf.d/aoc-snd-card/aoc-snd-card.conf" ] && bash -n "$base/cs35l41-protection.conf"
 }
 check 'sound has its drivers, firmware and settings, and the speakers their lock' sound_files
+# A setting whose name no driver knows would stop a call's sound from starting.
+sound_names() {
+  local file
+  for file in HANDSET HANDSFREE; do
+    [ "$(head -c 6 "$base/firmware/google/komodo-aoc/$file.dat")" = FV_SAM ] || { echo "     no tuning $file.dat"; return 1; }
+  done
+  python3 - "$base" <<'P'
+import re, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+known = {s.decode() for k in [*base.rglob('aoc_alsa*.ko'), *base.rglob('snd-soc-*.ko')]
+         for s in re.findall(rb'[ -~]{2,}', k.read_bytes())}
+missing, count = set(), 0
+for conf in (base / 'ucm2/komodo').glob('*.conf'):
+    for name, value in re.findall(r'"name=\'([^\']+)\' ?([^"]*)"', conf.read_text()):
+        count += 1
+        name = name.removeprefix('R ')
+        # Some names are put together from those of a part and its switch.
+        words = name.split(' ')
+        halves = any({' '.join(words[:n]), ' '.join(words[n:])} <= known for n in range(1, len(words)))
+        if name not in known and not halves:
+            missing.add(name)
+        if not re.fullmatch(r'[-\d,]*', value) and value not in known:
+            missing.add(f'{value}, for {name}')
+for m in sorted(missing):
+    print(f'     no driver knows {m}')
+sys.exit(bool(missing) or count < 60)
+P
+}
+check 'the drivers know every setting of the sound, and calls have their tuning' sound_names
 modem_files() {
   local version
   version=$(basename "$base")
