@@ -1,0 +1,9 @@
+[Unit]
+Description=What the modem kept of its last run
+
+[Mount]
+What=/dev/disk/by-partlabel/modem_userdata
+Where=/run/modem/userdata
+Type=f2fs
+Options=ro,norecovery,nosuid,nodev,noexec
+DirectoryMode=0700

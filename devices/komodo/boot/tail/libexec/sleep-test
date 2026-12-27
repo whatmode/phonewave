@@ -1,0 +1,94 @@
+#!/bin/bash
+# Tries full sleep, one careful step after the other. The system never does it
+# by itself on this phone until somebody has seen this work.
+#
+#   sudo /usr/lib/modules/$(uname -r)/libexec/sleep-test
+#
+# The kernel first only rehearses: it stops a little more each time, waits 5
+# seconds and goes on. Then the phone sleeps for 20 seconds, and its clock wakes
+# it. Every step is written down before it starts, so if the phone freezes, hold
+# the power button until it starts again, and run this once more: it says where
+# it stopped. Unplug the cable first; it can keep the phone awake.
+set -u
+power=/sys/power
+log=${SLEEP_TEST_LOG:-/var/log/komodo-sleep-test}
+steps='freezer devices platform processors core'
+# The lighter kind of sleep has no last two.
+grep -q '\[s2idle\]' "$power/mem_sleep" 2> /dev/null && steps='freezer devices platform'
+
+note() { echo "$*" >> "$log"; sync "$log"; }
+stop() { echo "$*" >&2; exit 1; }
+number() { cat "$power/suspend_stats/$1" 2> /dev/null || echo 0; }
+# What refused, as the kernel remembers it.
+reason() {
+	local device step
+	device=$(cat "$power/suspend_stats/last_failed_dev" 2> /dev/null)
+	step=$(cat "$power/suspend_stats/last_failed_step" 2> /dev/null)
+	echo "${device:-something} refused${step:+ at the step \"$step\"}"
+}
+
+[ "$(id -u)" = 0 ] || stop 'This needs sudo.'
+[ -w "$power/state" ] && [ -w "$power/pm_test" ] || stop 'This kernel cannot rehearse sleep.'
+
+if [ -s "$log" ]; then
+	last=$(tail -n 1 "$log")
+	case $last in
+	'trying '*)
+		echo "Last time the phone did not come back from this step: ${last#trying }"
+		echo "Sleep has to stay off. To try again anyway, delete $log first."
+		exit 1 ;;
+	esac
+fi
+
+clock=
+for c in /sys/class/rtc/rtc*; do
+	[ -w "$c/wakealarm" ] && { clock=$c; break; }
+done
+[ -n "$clock" ] || stop 'No clock can wake the phone, so this does not start.'
+
+trap 'echo none > $power/pm_test; echo 0 > $clock/wakealarm' EXIT
+echo none > "$power/pm_test"
+note "--- $(date) $(uname -r) $(cat "$power/mem_sleep" 2> /dev/null)"
+
+for step in $steps; do
+	grep -qw "$step" "$power/pm_test" || continue
+	echo "rehearsal: $step"
+	note "trying $step"
+	echo "$step" > "$power/pm_test"
+	if ! echo mem 2> /dev/null > "$power/state"; then
+		why=$(reason)
+		note "refused at $step: $why"
+		stop "It did not sleep: $why. The phone is fine, but sleep has to stay off."
+	fi
+	note "done $step"
+done
+echo none > "$power/pm_test"
+
+echo 'now 20 seconds of real sleep'
+note 'trying real sleep'
+before=$(cat "$clock/since_epoch")
+slept=$(number success)
+echo 0 > "$clock/wakealarm"
+if ! echo +20 > "$clock/wakealarm"; then
+	note 'refused: the clock takes no alarm'
+	stop 'The clock takes no alarm, so the phone would not wake up. Nothing was tried.'
+fi
+if ! echo mem 2> /dev/null > "$power/state"; then
+	why=$(reason)
+	note "refused: $why"
+	stop "It did not sleep: $why. The phone is fine, but sleep has to stay off."
+fi
+seconds=$(($(cat "$clock/since_epoch") - before))
+note "slept $seconds seconds"
+if [ "$(number success)" -le "$slept" ] || [ "$seconds" -lt 15 ]; then
+	woke=$(cat "$power/pm_wakeup_irq" 2> /dev/null)
+	stop "It woke up after $seconds seconds instead of 20${woke:+, because of interrupt $woke}. That costs battery, but harms nothing."
+fi
+echo "It slept $seconds seconds and came back."
+cat <<'T'
+Now check the screen, touch, Wi-Fi, Bluetooth, sound and a call. If all still
+work, this turns sleep on, and deleting the file turns it off again:
+
+  sudo mkdir -p /etc/systemd/sleep.conf.d
+  printf '[Sleep]\nAllowSuspend=yes\n' | sudo tee /etc/systemd/sleep.conf.d/90-komodo.conf
+T
